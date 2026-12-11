@@ -1,0 +1,21 @@
+[Unit]
+Description=UniLink 2.0 Campus Super-App Server
+After=network.target
+
+[Service]
+Type=simple
+User=azureuser
+Group=azureuser
+WorkingDirectory=/opt/unilink
+Environment=NODE_ENV=production
+Environment=PORT=3000
+EnvironmentFile=/opt/unilink/.env
+ExecStart=/usr/bin/npm start
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=unilink
+
+[Install]
+WantedBy=multi-user.target

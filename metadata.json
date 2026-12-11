@@ -1,0 +1,6 @@
+{
+  "name": "UniLink 2.0",
+  "description": "A comprehensive university student social network, academic library, campus marketplace, and digital ecosystem built for Nigerian and African campuses.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
