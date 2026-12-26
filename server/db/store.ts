@@ -119,13 +119,19 @@ export class DatabaseStore {
     return seeded;
   }
 
+  private serialize(snapshot: DatabaseSnapshot): string {
+    return process.env.NODE_ENV === 'production'
+      ? JSON.stringify(snapshot)
+      : JSON.stringify(snapshot, null, 2);
+  }
+
   private writeSync(snapshot: DatabaseSnapshot): void {
     const dir = path.dirname(this.filePath);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
     const tmpPath = `${this.filePath}.${process.pid}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(snapshot, null, 2), 'utf8');
+    fs.writeFileSync(tmpPath, this.serialize(snapshot), 'utf8');
     fs.renameSync(tmpPath, this.filePath);
   }
 
@@ -134,7 +140,7 @@ export class DatabaseStore {
       const dir = path.dirname(this.filePath);
       await fs.promises.mkdir(dir, { recursive: true });
       const tmpPath = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
-      await fs.promises.writeFile(tmpPath, JSON.stringify(this.data, null, 2), 'utf8');
+      await fs.promises.writeFile(tmpPath, this.serialize(this.data), 'utf8');
       await fs.promises.rename(tmpPath, this.filePath);
     });
     return this.writeChain;
@@ -190,16 +196,23 @@ export class DatabaseStore {
       id: user.id,
       handle: profile.handle,
       displayName: profile.displayName,
+      headline: profile.headline ?? '',
+      pronouns: profile.pronouns ?? '',
+      location: profile.location ?? '',
       universityId: profile.universityId,
       universityName: university?.name,
       universityShortName: university?.shortName,
       facultyId: profile.facultyId,
       facultyName: faculty?.name,
       departmentId: profile.departmentId,
-      departmentName: department?.name,
+      departmentName: profile.departmentCustom?.trim() || department?.name,
+      departmentCustom: profile.departmentCustom ?? '',
       level: profile.level,
       bio: profile.bio,
       interests: profile.interests,
+      skills: profile.skills ?? [],
+      socialLinks: profile.socialLinks ?? [],
+      certifications: profile.certifications ?? [],
       avatarUrl: profile.avatarUrl,
       coverUrl: profile.coverUrl,
       visibility: profile.visibility,

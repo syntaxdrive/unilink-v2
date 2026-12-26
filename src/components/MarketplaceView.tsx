@@ -7,6 +7,8 @@ import type {
   University,
 } from '../../shared/types.ts';
 import { api } from '../services/api.ts';
+import { useDebouncedValue } from '../hooks/useDebouncedValue.ts';
+import { appStore } from '../store/appStore.ts';
 import { ResilientImage } from './Avatar.tsx';
 
 interface MarketplaceViewProps {
@@ -27,6 +29,7 @@ export const MarketplaceView: React.FC<MarketplaceViewProps> = ({
   const [universityId, setUniversityId] = useState('');
   const [categoryId, setCategoryId] = useState('');
   const [q, setQ] = useState('');
+  const debouncedQ = useDebouncedValue(q, 250);
   const [savedOnly, setSavedOnly] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -46,27 +49,34 @@ export const MarketplaceView: React.FC<MarketplaceViewProps> = ({
   const [reportingId, setReportingId] = useState<string | null>(null);
   const [reportReason, setReportReason] = useState('');
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     setError('');
     try {
-      const res = await api.getMarketplace({
-        universityId: universityId || undefined,
-        categoryId: categoryId || undefined,
-        q: q || undefined,
-        saved: savedOnly,
-      });
+      const res = await api.getMarketplace(
+        {
+          universityId: universityId || undefined,
+          categoryId: categoryId || undefined,
+          q: debouncedQ || undefined,
+          saved: savedOnly,
+        },
+        signal,
+      );
+      if (signal?.aborted) return;
       setCategories(res.categories);
       setListings(res.listings);
     } catch (err) {
+      if ((err instanceof DOMException && err.name === 'AbortError') || signal?.aborted) return;
       setError(err instanceof Error ? err.message : 'Unable to load marketplace.');
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
-  }, [universityId, categoryId, q, savedOnly]);
+  }, [universityId, categoryId, debouncedQ, savedOnly]);
 
   useEffect(() => {
-    void load();
+    const controller = new AbortController();
+    void load(controller.signal);
+    return () => controller.abort();
   }, [load]);
 
   const handleCreate = async (e: React.FormEvent) => {
@@ -89,8 +99,11 @@ export const MarketplaceView: React.FC<MarketplaceViewProps> = ({
       setDescription('');
       setCampusLocation('');
       setImageUrl('');
+      appStore.toast('Listing published to Marketplace.', 'success');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to publish listing.');
+      const msg = err instanceof Error ? err.message : 'Failed to publish listing.';
+      setError(msg);
+      appStore.toast(msg, 'error');
     } finally {
       setSubmitting(false);
     }
@@ -105,7 +118,9 @@ export const MarketplaceView: React.FC<MarketplaceViewProps> = ({
       const res = await api.toggleSaveListing(id);
       setListings((prev) => prev.map((l) => (l.id === id ? res.listing : l)));
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to save listing.');
+      const msg = err instanceof Error ? err.message : 'Unable to save listing.';
+      setError(msg);
+      appStore.toast(msg, 'error');
     }
   };
 
@@ -114,7 +129,9 @@ export const MarketplaceView: React.FC<MarketplaceViewProps> = ({
       const res = await api.updateListing(id, { status });
       setListings((prev) => prev.map((l) => (l.id === id ? res.listing : l)));
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Update failed.');
+      const msg = err instanceof Error ? err.message : 'Update failed.';
+      setError(msg);
+      appStore.toast(msg, 'error');
     }
   };
 
@@ -122,8 +139,11 @@ export const MarketplaceView: React.FC<MarketplaceViewProps> = ({
     try {
       await api.deleteListing(id);
       setListings((prev) => prev.filter((l) => l.id !== id));
+      appStore.toast('Listing removed.', 'info');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Delete failed.');
+      const msg = err instanceof Error ? err.message : 'Delete failed.';
+      setError(msg);
+      appStore.toast(msg, 'error');
     }
   };
 
@@ -136,8 +156,11 @@ export const MarketplaceView: React.FC<MarketplaceViewProps> = ({
       await api.submitReport({ targetType: 'listing', targetId: id, reason: reportReason });
       setReportingId(null);
       setReportReason('');
+      appStore.toast('Report submitted for moderation.', 'success');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Report failed.');
+      const msg = err instanceof Error ? err.message : 'Report failed.';
+      setError(msg);
+      appStore.toast(msg, 'error');
     }
   };
 

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Award,
   BadgeCheck,
@@ -12,6 +12,7 @@ import {
   Link2,
   Loader2,
   MessageSquare,
+  PenSquare,
   Pencil,
   Repeat2,
   Search,
@@ -20,6 +21,7 @@ import {
   SmilePlus,
   Sparkles,
   Trash2,
+  TrendingUp,
   Video,
   X,
 } from 'lucide-react';
@@ -27,12 +29,12 @@ import type {
   AuthenticatedSessionUser,
   PostCommentView,
   PostView,
-  PublicUserProfile,
   ReactionType,
-  RssNewsItemView,
   University,
 } from '../../shared/types.ts';
 import { api } from '../services/api.ts';
+import { useDebouncedValue } from '../hooks/useDebouncedValue.ts';
+import { applyOptimisticPostReaction, appStore, useAppStore } from '../store/appStore.ts';
 import { Avatar, ResilientImage } from './Avatar.tsx';
 import { ShortsPlayerModal } from './ShortsPlayerModal.tsx';
 import { ArrowUpRight, BookOpen, Maximize2, Newspaper, RefreshCw } from 'lucide-react';
@@ -67,48 +69,53 @@ function formatRelativeTime(iso: string): string {
   return `${Math.floor(diffHr / 24)}d`;
 }
 
-function applyOptimisticReaction(post: PostView, requestedType: ReactionType): PostView {
-  const nextCounts = { ...post.reactionCounts };
-  const prevType = post.userReaction;
-  let nextUserReaction: ReactionType | null = requestedType;
-
-  if (prevType === requestedType) {
-    nextCounts[prevType] = Math.max(0, nextCounts[prevType] - 1);
-    nextUserReaction = null;
-  } else {
-    if (prevType) {
-      nextCounts[prevType] = Math.max(0, nextCounts[prevType] - 1);
-    }
-    nextCounts[requestedType] += 1;
-  }
-
-  const totalReactions =
-    nextCounts.like + nextCounts.celebrate + nextCounts.insightful + nextCounts.support;
-
-  return {
-    ...post,
-    reactionCounts: nextCounts,
-    totalReactions,
-    userReaction: nextUserReaction,
-  };
-}
-
 export const FeedView: React.FC<FeedViewProps> = ({
   currentUser,
   universities,
   onRequireAuth,
   onOpenStudyRoom,
 }) => {
-  const [posts, setPosts] = useState<PostView[]>([]);
   const [sharedPost, setSharedPost] = useState<PostView | null>(null);
   const [filter, setFilter] = useState<'all' | 'campus' | 'videos' | 'following' | 'bookmarks'>('all');
   const [hashtag, setHashtag] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
-  const [hasMore, setHasMore] = useState(false);
+  const debouncedSearch = useDebouncedValue(searchQuery, 250);
 
-  // Composer state
+  const uniKey = currentUser?.universityId ?? universities[0]?.id ?? '';
+  const sliceKey = `${filter}|${hashtag}|${debouncedSearch}|${uniKey}`;
+
+  const postsById = useAppStore((s) => s.postsById);
+  const activeSlice = useAppStore((s) => s.feedSlices[sliceKey]);
+  const trendingPostId = useAppStore((s) => s.trendingPostId);
+  const newsItems = useAppStore((s) => s.newsItems);
+  const newsLastFetched = useAppStore((s) => s.newsLastFetchedAt);
+  const usersById = useAppStore((s) => s.usersById);
+  const studentsDirectoryIds = useAppStore((s) => s.studentsDirectoryIds);
+
+  const trendingPost = trendingPostId ? postsById[trendingPostId] ?? null : null;
+
+  const posts = useMemo(
+    () => (activeSlice ? activeSlice.ids.map((id) => postsById[id]).filter(Boolean) : []),
+    [activeSlice, postsById],
+  );
+  const visiblePosts = useMemo(() => {
+    const showTrendingBanner = Boolean(trendingPost && !sharedPost && !hashtag && !debouncedSearch);
+    if (showTrendingBanner && filter === 'all' && trendingPost) {
+      return posts.filter((p) => p.id !== trendingPost.id);
+    }
+    return posts;
+  }, [posts, trendingPost, sharedPost, hashtag, debouncedSearch, filter]);
+  const hasMore = activeSlice?.hasMore ?? false;
+  const mentionDirectory = useMemo(
+    () => studentsDirectoryIds.map((id) => usersById[id]).filter(Boolean),
+    [studentsDirectoryIds, usersById],
+  );
+
+  const [loading, setLoading] = useState(() => !activeSlice);
+  const [error, setError] = useState('');
+
+  // Composer modal state
+  const [showComposerModal, setShowComposerModal] = useState(false);
   const [newContent, setNewContent] = useState('');
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [uploadingMedia, setUploadingMedia] = useState(false);
@@ -118,12 +125,9 @@ export const FeedView: React.FC<FeedViewProps> = ({
   const [posting, setPosting] = useState(false);
 
   // Daily RSS Personalized News Digest
-  const [newsItems, setNewsItems] = useState<RssNewsItemView[]>([]);
-  const [newsLastFetched, setNewsLastFetched] = useState<string | null>(null);
   const [refreshingNews, setRefreshingNews] = useState(false);
 
   // @Mention autocomplete
-  const [mentionDirectory, setMentionDirectory] = useState<PublicUserProfile[]>([]);
   const [activeMentionQuery, setActiveMentionQuery] = useState<string | null>(null);
 
   // Shorts Vertical Modal
@@ -146,48 +150,85 @@ export const FeedView: React.FC<FeedViewProps> = ({
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const loadPosts = useCallback(
-    async (offset = 0, append = false) => {
-      if (!append) setLoading(true);
-      setError('');
-      try {
-        const res = await api.getPosts({
-          filter,
-          hashtag: hashtag || undefined,
-          q: searchQuery || undefined,
-          universityId: currentUser?.universityId ?? universities[0]?.id,
-          offset,
-          limit: 15,
-        });
-        setPosts((prev) => (append ? [...prev, ...res.posts] : res.posts));
-        setHasMore(res.hasMore);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : 'Unable to load campus feed.');
-      } finally {
+    async (offset = 0, append = false, signal?: AbortSignal) => {
+      const existingSlice = appStore.getState().feedSlices[sliceKey];
+      // Show cached posts immediately (stale-while-revalidate) when switching back to a visited filter
+      if (!append && !existingSlice) {
+        setLoading(true);
+      } else if (!append) {
         setLoading(false);
       }
+      setError('');
+      try {
+        const res = await api.getPosts(
+          {
+            filter,
+            hashtag: hashtag || undefined,
+            q: debouncedSearch || undefined,
+            universityId: uniKey || undefined,
+            offset,
+            limit: 15,
+          },
+          signal,
+        );
+        if (signal?.aborted) return;
+        appStore.setFeedSlice(sliceKey, res.posts, res.total, res.hasMore, append);
+      } catch (err) {
+        if ((err instanceof DOMException && err.name === 'AbortError') || signal?.aborted) return;
+        setError(err instanceof Error ? err.message : 'Unable to load campus feed.');
+      } finally {
+        if (!signal?.aborted) setLoading(false);
+      }
     },
-    [filter, hashtag, searchQuery, currentUser?.universityId, universities],
+    [sliceKey, filter, hashtag, debouncedSearch, uniKey],
   );
 
   useEffect(() => {
-    void loadPosts(0, false);
+    const controller = new AbortController();
+    void loadPosts(0, false, controller.signal);
+    return () => controller.abort();
   }, [loadPosts]);
 
-  // Load Personalized Daily RSS News & student handles for @mention suggestions
+  // Load Trending spotlight post, Daily RSS News & student handles using shared deduped cache
   useEffect(() => {
-    api
-      .getRssNews()
-      .then((res) => {
-        setNewsItems(res.items);
-        setNewsLastFetched(res.lastFetchedAt);
-      })
-      .catch(() => {});
+    const state = appStore.getState();
+    if (!appStore.isFresh(state.trendingPostFetchedAt, 60_000)) {
+      void appStore
+        .dedupe(`posts:trending:${uniKey}`, () => api.getTrendingPost(uniKey || undefined))
+        .then((res) => {
+          appStore.setTrendingPost(res.post);
+        })
+        .catch(() => {});
+    }
 
-    api
-      .discoverStudents()
-      .then((res) => setMentionDirectory(res.students))
-      .catch(() => {});
-  }, [currentUser?.id]);
+    if (!appStore.isFresh(state.newsFetchedAt, 5 * 60_000)) {
+      void appStore
+        .dedupe('news:digest', () => api.getRssNews())
+        .then((res) => {
+          appStore.setNews(res.items, res.lastFetchedAt);
+        })
+        .catch(() => {});
+    }
+
+    if (!appStore.isFresh(state.studentsDirectoryFetchedAt, 60_000) || state.studentsDirectoryIds.length === 0) {
+      void appStore
+        .dedupe('students:dir', () => api.discoverStudents({}))
+        .then((res) => {
+          appStore.upsertUsers(res.students, true);
+        })
+        .catch(() => {});
+    }
+  }, [currentUser?.id, uniKey]);
+
+  // Close Create Post modal on Escape
+  useEffect(() => {
+    if (!showComposerModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowComposerModal(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showComposerModal]);
 
   // Support deep links like /?post=post_123 when someone opens a shared post link
   useEffect(() => {
@@ -196,6 +237,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
     api
       .getPost(sharedId)
       .then((res) => {
+        appStore.upsertPost(res.post);
         setSharedPost(res.post);
         setOpenCommentsPostId(res.post.id);
         return api.getComments(res.post.id).then((cRes) => {
@@ -206,7 +248,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
   }, []);
 
   const syncPostInState = (updated: PostView) => {
-    setPosts((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+    appStore.upsertPost(updated);
     setSharedPost((prev) => (prev && prev.id === updated.id ? updated : prev));
   };
 
@@ -366,12 +408,18 @@ export const FeedView: React.FC<FeedViewProps> = ({
         content: newContent,
         media: attachments.map((a) => ({ type: a.type, url: a.url, alt: a.alt })),
       });
-      setPosts((prev) => [res.post, ...prev]);
+      const prependKeys = [sliceKey, `all|||${uniKey}`, `campus|||${uniKey}`];
+      appStore.upsertPost(res.post, prependKeys);
       setNewContent('');
       setAttachments([]);
       setShowUrlInput(false);
+      setActiveMentionQuery(null);
+      setShowComposerModal(false);
+      appStore.toast('Post published.', 'success');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to publish post.');
+      const msg = err instanceof Error ? err.message : 'Failed to publish post.';
+      setError(msg);
+      appStore.toast(msg, 'error');
     } finally {
       setPosting(false);
     }
@@ -388,13 +436,15 @@ export const FeedView: React.FC<FeedViewProps> = ({
     setOpenReactionMenuPostId(null);
 
     const snapshot = post;
-    syncPostInState(applyOptimisticReaction(post, requestedType));
+    syncPostInState(applyOptimisticPostReaction(post, requestedType));
     try {
       const res = await api.reactPost(post.id, requestedType);
       syncPostInState(res.post);
     } catch (err) {
       syncPostInState(snapshot);
-      setError(err instanceof Error ? err.message : 'Reaction failed');
+      const msg = err instanceof Error ? err.message : 'Reaction failed';
+      setError(msg);
+      appStore.toast(msg, 'error');
     } finally {
       pendingActionKeys.current.delete(lockKey);
     }
@@ -501,12 +551,15 @@ export const FeedView: React.FC<FeedViewProps> = ({
       if (res.post) {
         syncPostInState(res.post);
       } else {
-        setPosts((prev) => prev.map((p) => (p.id === postId ? { ...p, commentCount: p.commentCount + 1 } : p)));
+        const current = appStore.getState().postsById[postId];
+        if (current) appStore.upsertPost({ ...current, commentCount: current.commentCount + 1 });
       }
       setCommentDraftByPost((prev) => ({ ...prev, [postId]: '' }));
       setReplyTargetByPost((prev) => ({ ...prev, [postId]: null }));
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Comment failed');
+      const msg = err instanceof Error ? err.message : 'Comment failed';
+      setError(msg);
+      appStore.toast(msg, 'error');
     }
   };
 
@@ -521,7 +574,9 @@ export const FeedView: React.FC<FeedViewProps> = ({
         syncPostInState(res.post);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to delete comment');
+      const msg = err instanceof Error ? err.message : 'Unable to delete comment';
+      setError(msg);
+      appStore.toast(msg, 'error');
     }
   };
 
@@ -531,18 +586,24 @@ export const FeedView: React.FC<FeedViewProps> = ({
       const res = await api.editPost(postId, editDraft);
       syncPostInState(res.post);
       setEditingPostId(null);
+      appStore.toast('Post updated.', 'success');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Edit failed');
+      const msg = err instanceof Error ? err.message : 'Edit failed';
+      setError(msg);
+      appStore.toast(msg, 'error');
     }
   };
 
   const handleDelete = async (postId: string) => {
     try {
       await api.deletePost(postId);
-      setPosts((prev) => prev.filter((p) => p.id !== postId));
+      appStore.removePost(postId);
       setSharedPost((prev) => (prev && prev.id === postId ? null : prev));
+      appStore.toast('Post deleted.', 'info');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Delete failed');
+      const msg = err instanceof Error ? err.message : 'Delete failed';
+      setError(msg);
+      appStore.toast(msg, 'error');
     }
   };
 
@@ -555,12 +616,23 @@ export const FeedView: React.FC<FeedViewProps> = ({
       await api.submitReport({ targetType: 'post', targetId: postId, reason: reportReason });
       setReportingPostId(null);
       setReportReason('');
+      appStore.toast('Report submitted for moderation.', 'success');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Report failed');
+      const msg = err instanceof Error ? err.message : 'Report failed';
+      setError(msg);
+      appStore.toast(msg, 'error');
     }
   };
 
-  const renderPostCard = (post: PostView, highlightShared = false) => {
+  const openComposer = () => {
+    if (!currentUser) {
+      onRequireAuth();
+      return;
+    }
+    setShowComposerModal(true);
+  };
+
+  const renderPostCard = (post: PostView, variant: 'default' | 'shared' | 'trending' = 'default') => {
     const isAuthor = currentUser?.id === post.author.id;
     const canModerate = currentUser && ['moderator', 'university_admin', 'super_admin'].includes(currentUser.role);
     const activeReaction = post.userReaction
@@ -581,15 +653,16 @@ export const FeedView: React.FC<FeedViewProps> = ({
 
     const activeBreakdown = REACTION_META.filter((r) => post.reactionCounts[r.type] > 0);
     const replyTarget = replyTargetByPost[post.id];
+    const highlighted = variant === 'shared' || variant === 'trending';
 
     return (
       <article
-        key={highlightShared ? `shared-${post.id}` : post.id}
+        key={variant === 'default' ? post.id : `${variant}-${post.id}`}
         className={`bg-white rounded-2xl p-4 sm:p-5 border ${
-          highlightShared ? 'border-emerald-700 ring-2 ring-emerald-700/15' : 'border-neutral-200'
+          highlighted ? 'border-emerald-700 ring-1 ring-emerald-700/15' : 'border-neutral-200'
         }`}
       >
-        {highlightShared && (
+        {variant === 'shared' && (
           <div className="mb-3 pb-2 border-b border-emerald-100 flex items-center justify-between gap-2 text-xs text-emerald-800 font-semibold">
             <span>Shared Campus Post</span>
             <button
@@ -604,6 +677,18 @@ export const FeedView: React.FC<FeedViewProps> = ({
             >
               Dismiss
             </button>
+          </div>
+        )}
+
+        {variant === 'trending' && (
+          <div className="mb-3 pb-2.5 border-b border-emerald-100 flex items-center justify-between gap-2">
+            <div className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-900">
+              <TrendingUp className="w-4 h-4 text-emerald-700" />
+              <span>Trending on Campus</span>
+            </div>
+            <span className="text-[11px] font-medium text-neutral-500 tabular-nums">
+              {post.totalReactions + post.commentCount + post.repostCount} interactions
+            </span>
           </div>
         )}
 
@@ -1077,38 +1162,88 @@ export const FeedView: React.FC<FeedViewProps> = ({
   };
 
   return (
-    <div className="space-y-6">
-      {/* Compact Hero / Campus Identity Banner */}
-      <div className="relative overflow-hidden rounded-2xl border border-neutral-200 bg-neutral-950 text-white">
-        <ResilientImage
-          src="/src/assets/images/unilink_campus_hero_1797010984133.jpg"
-          alt="University of Ibadan students walking on campus"
-          className="h-44 sm:h-52 w-full object-cover opacity-55"
-        />
-        <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/45 to-transparent p-5 sm:p-6 flex flex-col justify-end">
-          <p className="text-xs font-medium text-emerald-300">
-            {currentUser?.universityName ?? 'University of Ibadan'} · Multi-Campus Network
-          </p>
-          <h1 className="font-display text-xl sm:text-2xl font-bold tracking-tight mt-1">
-            Campus Pulse & Academic Commons
-          </h1>
-          <p className="text-xs sm:text-sm text-neutral-200 mt-1 max-w-xl">
-            Share posts, short campus videos, lecture notes, and follow verified student builders across Nigerian universities.
-          </p>
+    <div className="space-y-5">
+      {/* Shared Deep-Linked Post */}
+      {sharedPost && renderPostCard(sharedPost, 'shared')}
+
+      {/* Trending Post Spotlight (first thing students see) */}
+      {!sharedPost && !hashtag && !debouncedSearch && trendingPost && renderPostCard(trendingPost, 'trending')}
+
+      {/* Accessible Quick Create Post Bar (opens full composer modal) */}
+      <div className="bg-white border border-neutral-200 rounded-2xl p-3 sm:p-4 flex flex-wrap sm:flex-nowrap items-center gap-3">
+        <Avatar name={currentUser?.displayName ?? 'Guest Student'} src={currentUser?.avatarUrl} size="md" />
+        <button
+          type="button"
+          onClick={openComposer}
+          className="flex-1 min-w-[160px] min-h-[42px] px-4 py-2 text-left text-xs sm:text-sm text-neutral-500 bg-neutral-50 hover:bg-neutral-100 border border-neutral-200 rounded-xl transition-colors"
+        >
+          {currentUser
+            ? `Share an update with ${currentUser.universityShortName ?? 'campus'}...`
+            : 'Sign in to share an update, photo, or video...'}
+        </button>
+        <div className="flex items-center gap-1.5 w-full sm:w-auto justify-end">
+          <button
+            type="button"
+            onClick={openComposer}
+            className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-neutral-700 hover:bg-neutral-100 rounded-xl transition-colors"
+          >
+            <ImagePlus className="w-4 h-4 text-emerald-700" />
+            <span className="hidden sm:inline">Photo</span>
+          </button>
+          <button
+            type="button"
+            onClick={openComposer}
+            className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-neutral-700 hover:bg-neutral-100 rounded-xl transition-colors"
+          >
+            <Video className="w-4 h-4 text-emerald-700" />
+            <span className="hidden sm:inline">Video</span>
+          </button>
+          <button
+            type="button"
+            onClick={openComposer}
+            className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-semibold rounded-xl transition-colors whitespace-nowrap"
+          >
+            <PenSquare className="w-3.5 h-3.5" />
+            <span>Create Post</span>
+          </button>
         </div>
       </div>
 
-      {/* Shared Deep-Linked Post */}
-      {sharedPost && renderPostCard(sharedPost, true)}
+      {/* Focused Create Post Modal */}
+      {showComposerModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[1px] flex items-end sm:items-center justify-center p-0 sm:p-4"
+          onClick={() => setShowComposerModal(false)}
+        >
+          <form
+            onSubmit={handleCreatePost}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-xl bg-white border border-neutral-200 rounded-t-2xl sm:rounded-2xl shadow-2xl p-4 sm:p-5 space-y-4 max-h-[90vh] overflow-y-auto"
+          >
+            <div className="flex items-center justify-between pb-3 border-b border-neutral-100">
+              <div className="flex items-center gap-2.5">
+                <Avatar name={currentUser?.displayName ?? 'Student'} src={currentUser?.avatarUrl} size="sm" />
+                <div>
+                  <h2 className="font-display text-sm font-bold text-neutral-950">Create Post</h2>
+                  <p className="text-[11px] text-neutral-500">
+                    {currentUser?.universityShortName ?? 'UniLink'} · Type @ to tag or # for topics
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowComposerModal(false)}
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-neutral-500 hover:bg-neutral-100"
+                aria-label="Close post composer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
 
-      {/* Composer */}
-      <form onSubmit={handleCreatePost} className="bg-white border border-neutral-200 rounded-2xl p-4 sm:p-5">
-        <div className="flex gap-3">
-          <Avatar name={currentUser?.displayName ?? 'Guest Student'} src={currentUser?.avatarUrl} size="md" />
-          <div className="flex-1 min-w-0">
             <div className="relative">
               <textarea
-                rows={3}
+                rows={4}
+                autoFocus
                 maxLength={1500}
                 value={newContent}
                 onChange={(e) => {
@@ -1116,11 +1251,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                   setNewContent(val);
                   setActiveMentionQuery(extractTrailingMentionQuery(val));
                 }}
-                placeholder={
-                  currentUser
-                    ? `Share an update, photo, or video with ${currentUser.universityShortName ?? 'campus'}... Type @ to tag a student or # for topics`
-                    : 'Sign in or register to post updates, campus videos, or study notes...'
-                }
+                placeholder={`What's happening at ${currentUser?.universityShortName ?? 'campus'}?`}
                 className="w-full resize-none text-sm text-neutral-900 placeholder:text-neutral-400 focus:outline-none"
               />
 
@@ -1147,7 +1278,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
             </div>
 
             {attachments.length > 0 && (
-              <div className="mt-2 grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 {attachments.map((att) => (
                   <div key={att.id} className="relative rounded-xl overflow-hidden border border-neutral-200 bg-neutral-100">
                     {att.type === 'video' ? (
@@ -1176,7 +1307,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
             )}
 
             {showUrlInput && (
-              <div className="mt-2 p-2.5 rounded-xl bg-neutral-50 border border-neutral-200 flex flex-col sm:flex-row gap-2">
+              <div className="p-2.5 rounded-xl bg-neutral-50 border border-neutral-200 flex flex-col sm:flex-row gap-2">
                 <select
                   value={externalMediaType}
                   onChange={(e) => setExternalMediaType(e.target.value as 'image' | 'video')}
@@ -1202,7 +1333,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
               </div>
             )}
 
-            <div className="mt-3 pt-3 border-t border-neutral-100 flex flex-wrap items-center justify-between gap-2">
+            <div className="pt-3 border-t border-neutral-100 flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1">
                 <label className="min-h-[40px] inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-neutral-700 hover:bg-neutral-100 rounded-lg cursor-pointer transition-colors">
                   <ImagePlus className="w-4 h-4 text-emerald-700" />
@@ -1248,17 +1379,17 @@ export const FeedView: React.FC<FeedViewProps> = ({
                 <span className="text-[11px] text-neutral-400 tabular-nums">{newContent.length}/1500</span>
                 <button
                   type="submit"
-                  disabled={posting || uploadingMedia}
+                  disabled={posting || uploadingMedia || (!newContent.trim() && attachments.length === 0)}
                   className="min-h-[40px] inline-flex items-center gap-2 px-4 py-2 bg-emerald-800 hover:bg-emerald-900 disabled:opacity-50 text-white text-xs font-semibold rounded-xl transition-colors whitespace-nowrap"
                 >
                   <Send className="w-3.5 h-3.5" />
-                  <span>{posting ? 'Publishing...' : currentUser ? 'Publish Post' : 'Sign In to Post'}</span>
+                  <span>{posting ? 'Publishing...' : 'Publish Post'}</span>
                 </button>
               </div>
             </div>
-          </div>
+          </form>
         </div>
-      </form>
+      )}
 
       {/* Daily Personalized RSS Web & Campus News Digest */}
       {newsItems.length > 0 && (
@@ -1284,8 +1415,9 @@ export const FeedView: React.FC<FeedViewProps> = ({
                 try {
                   await api.refreshRssNews();
                   const next = await api.getRssNews();
-                  setNewsItems(next.items);
-                  setNewsLastFetched(next.lastFetchedAt);
+                  appStore.setNews(next.items, next.lastFetchedAt);
+                } catch (err) {
+                  appStore.toast(err instanceof Error ? err.message : 'Unable to refresh digest.', 'error');
                 } finally {
                   setRefreshingNews(false);
                 }
@@ -1402,14 +1534,14 @@ export const FeedView: React.FC<FeedViewProps> = ({
             </div>
           ))}
         </div>
-      ) : posts.length === 0 ? (
+      ) : visiblePosts.length === 0 && !trendingPost ? (
         <div className="bg-white border border-neutral-200 rounded-2xl p-8 text-center">
           <h3 className="font-display text-base font-semibold text-neutral-900">No posts match this view yet</h3>
           <p className="text-xs text-neutral-500 mt-1">Be the first student to start a conversation or switch your feed filter.</p>
         </div>
       ) : (
         <div className="space-y-4">
-          {posts.map((post) => renderPostCard(post, false))}
+          {visiblePosts.map((post) => renderPostCard(post, 'default'))}
 
           {hasMore && (
             <button
@@ -1422,6 +1554,17 @@ export const FeedView: React.FC<FeedViewProps> = ({
           )}
         </div>
       )}
+
+      {/* Persistent Floating Create Post Button */}
+      <button
+        type="button"
+        onClick={openComposer}
+        aria-label="Create new post"
+        className="fixed bottom-20 right-4 lg:bottom-6 lg:right-6 z-30 min-h-[48px] inline-flex items-center gap-2 px-4 py-3 bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-semibold rounded-2xl shadow-lg hover:shadow-xl transition-all"
+      >
+        <PenSquare className="w-4 h-4" />
+        <span>New Post</span>
+      </button>
 
       {/* Fullscreen Vertical Social Shorts Player (double-tap any video) */}
       {shortsStartPostId && (

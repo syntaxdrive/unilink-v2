@@ -1,13 +1,12 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCheck, Download, FileText, ImagePlus, Paperclip, Plus, Send, Trash2, Users } from 'lucide-react';
 import type {
   AuthenticatedSessionUser,
-  ConversationView,
   MessageView,
-  PublicUserProfile,
 } from '../../shared/types.ts';
 import { api } from '../services/api.ts';
 import { realtimeClient } from '../services/ws.ts';
+import { appStore, useAppStore } from '../store/appStore.ts';
 import { Avatar, ResilientImage } from './Avatar.tsx';
 
 interface MessagesViewProps {
@@ -18,6 +17,8 @@ interface MessagesViewProps {
   onClearInitialTarget: () => void;
 }
 
+const EMPTY_MESSAGES: MessageView[] = [];
+
 export const MessagesView: React.FC<MessagesViewProps> = ({
   currentUser,
   initialTargetUserId,
@@ -25,48 +26,76 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
   onRequireAuth,
   onClearInitialTarget,
 }) => {
-  const [conversations, setConversations] = useState<ConversationView[]>([]);
+  const conversationsById = useAppStore((s) => s.conversationsById);
+  const conversationOrder = useAppStore((s) => s.conversationOrder);
+  const conversationsFetchedAt = useAppStore((s) => s.conversationsFetchedAt);
+  const usersById = useAppStore((s) => s.usersById);
+  const studentsDirectoryIds = useAppStore((s) => s.studentsDirectoryIds);
+
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
-  const [messages, setMessages] = useState<MessageView[]>([]);
+  const messages = useAppStore((s) =>
+    activeConvId ? s.messagesByConvId[activeConvId] ?? EMPTY_MESSAGES : EMPTY_MESSAGES,
+  );
+
+  const conversations = useMemo(
+    () => conversationOrder.map((id) => conversationsById[id]).filter(Boolean),
+    [conversationOrder, conversationsById],
+  );
+  const directory = useMemo(
+    () => studentsDirectoryIds.map((id) => usersById[id]).filter(Boolean),
+    [studentsDirectoryIds, usersById],
+  );
+
   const [draft, setDraft] = useState('');
   const [attachmentUrl, setAttachmentUrl] = useState('');
   const [attachmentName, setAttachmentName] = useState('');
   const [uploadingFile, setUploadingFile] = useState(false);
   const [showAttachInput, setShowAttachInput] = useState(false);
   const [typingName, setTypingName] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => conversationsFetchedAt === 0);
   const [error, setError] = useState('');
 
   // New conversation modal/drawer
   const [showNewModal, setShowNewModal] = useState(false);
-  const [directory, setDirectory] = useState<PublicUserProfile[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [groupTitle, setGroupTitle] = useState('');
 
+  const activeConvIdRef = useRef<string | null>(activeConvId);
+  activeConvIdRef.current = activeConvId;
   const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
 
-  const loadConversations = useCallback(async () => {
+  const loadConversations = useCallback(async (force = false) => {
     if (!currentUser) {
       setLoading(false);
       return;
     }
-    setLoading(true);
+    const state = appStore.getState();
+    if (!force && appStore.isFresh(state.conversationsFetchedAt, 30_000)) {
+      setLoading(false);
+      if (!activeConvIdRef.current && state.conversationOrder.length > 0) {
+        setActiveConvId(state.conversationOrder[0]);
+      }
+      return;
+    }
+    if (state.conversationOrder.length === 0) setLoading(true);
     try {
-      const res = await api.getConversations();
-      setConversations(res.conversations);
-      if (!activeConvId && res.conversations.length > 0) {
+      const res = await appStore.dedupe('conversations:list', () => api.getConversations());
+      appStore.setConversations(res.conversations);
+      if (!activeConvIdRef.current && res.conversations.length > 0) {
         setActiveConvId(res.conversations[0].id);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load conversations.');
+      const msg = err instanceof Error ? err.message : 'Unable to load conversations.';
+      setError(msg);
+      appStore.toast(msg, 'error');
     } finally {
       setLoading(false);
     }
-  }, [currentUser, activeConvId]);
+  }, [currentUser]);
 
   useEffect(() => {
-    void loadConversations();
+    void loadConversations(false);
   }, [loadConversations]);
 
   // Auto-open direct message if launched from Explore or Marketplace
@@ -75,67 +104,58 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
     api
       .createConversation({ type: 'direct', participantIds: [initialTargetUserId] })
       .then((res) => {
-        setConversations((prev) => {
-          const exists = prev.some((c) => c.id === res.conversation.id);
-          return exists ? prev : [res.conversation, ...prev];
-        });
+        appStore.upsertConversation(res.conversation);
         setActiveConvId(res.conversation.id);
         onClearInitialTarget();
       })
       .catch((err) => {
-        setError(err instanceof Error ? err.message : 'Could not open conversation.');
+        const msg = err instanceof Error ? err.message : 'Could not open conversation.';
+        setError(msg);
+        appStore.toast(msg, 'error');
         onClearInitialTarget();
       });
   }, [currentUser, initialTargetUserId, onClearInitialTarget]);
 
-  // Load messages when active conversation changes
+  // Load messages when active conversation changes (guarded against rapid-switch races)
   useEffect(() => {
-    if (!currentUser || !activeConvId) {
-      setMessages([]);
-      return;
-    }
+    setTypingName(null);
+    if (!currentUser || !activeConvId) return;
+    let cancelled = false;
+    const targetConvId = activeConvId;
+    appStore.markConversationReadLocal(targetConvId);
     api
-      .getMessages(activeConvId)
+      .getMessages(targetConvId)
       .then((res) => {
-        setMessages(res.messages);
-        void api.markConversationRead(activeConvId);
-        setConversations((prev) => prev.map((c) => (c.id === activeConvId ? { ...c, unreadCount: 0 } : c)));
+        if (cancelled || activeConvIdRef.current !== targetConvId) return;
+        appStore.setConversationMessages(targetConvId, res.messages);
+        void api.markConversationRead(targetConvId).catch(() => {});
       })
-      .catch((err) => setError(err instanceof Error ? err.message : 'Failed to load messages.'));
+      .catch((err) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : 'Failed to load messages.');
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [currentUser, activeConvId]);
 
-  // Real-time WebSocket event subscription
+  // View-local WS listener (root App.tsx ingests message:new/read/deleted into appStore)
   useEffect(() => {
     if (!currentUser) return;
     const unsub = realtimeClient.subscribe((evt) => {
-      if (evt.type === 'message:new') {
-        if (evt.conversationId === activeConvId) {
-          setMessages((prev) => (prev.some((m) => m.id === evt.message.id) ? prev : [...prev, evt.message]));
-          if (evt.message.senderId !== currentUser.id) {
-            void api.markConversationRead(evt.conversationId);
-          }
-        }
-        void loadConversations();
-      } else if (evt.type === 'message:read' && evt.conversationId === activeConvId) {
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.readByUserIds.includes(evt.userId)
-              ? m
-              : { ...m, readByUserIds: [...m.readByUserIds, evt.userId] },
-          ),
-        );
-      } else if (evt.type === 'message:deleted' && evt.conversationId === activeConvId) {
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === evt.messageId ? { ...m, content: 'Message deleted', deletedAt: new Date().toISOString() } : m,
-          ),
-        );
-      } else if (evt.type === 'typing:update' && evt.conversationId === activeConvId) {
+      if (evt.type === 'typing:update' && evt.conversationId === activeConvIdRef.current) {
         setTypingName(evt.isTyping ? evt.displayName : null);
+      } else if (
+        evt.type === 'message:new' &&
+        evt.conversationId === activeConvIdRef.current &&
+        evt.message.senderId !== currentUser.id
+      ) {
+        appStore.markConversationReadLocal(evt.conversationId);
+        void api.markConversationRead(evt.conversationId).catch(() => {});
       }
     });
     return unsub;
-  }, [currentUser, activeConvId, loadConversations]);
+  }, [currentUser]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -147,7 +167,7 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
     realtimeClient.sendTyping(activeConvId, true);
     if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
     typingTimeoutRef.current = setTimeout(() => {
-      if (activeConvId) realtimeClient.sendTyping(activeConvId, false);
+      if (activeConvIdRef.current) realtimeClient.sendTyping(activeConvIdRef.current, false);
     }, 1500);
   };
 
@@ -160,35 +180,42 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
         attachmentUrl: attachmentUrl.trim() || undefined,
         attachmentName: attachmentUrl.trim() ? attachmentName || 'Shared attachment' : undefined,
       });
-      setMessages((prev) => (prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message]));
+      appStore.appendMessageIdempotent(activeConvId, res.message, currentUser?.id);
       setDraft('');
       setAttachmentUrl('');
       setAttachmentName('');
       setShowAttachInput(false);
       realtimeClient.sendTyping(activeConvId, false);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Message failed to send.');
+      const msg = err instanceof Error ? err.message : 'Message failed to send.';
+      setError(msg);
+      appStore.toast(msg, 'error');
     }
   };
 
   const handleDeleteMsg = async (msgId: string) => {
+    if (!activeConvId) return;
     try {
       await api.deleteMessage(msgId);
-      setMessages((prev) =>
-        prev.map((m) => (m.id === msgId ? { ...m, content: 'Message deleted', deletedAt: new Date().toISOString() } : m)),
-      );
+      appStore.markMessageDeleted(activeConvId, msgId);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to delete message.');
+      const msg = err instanceof Error ? err.message : 'Unable to delete message.';
+      setError(msg);
+      appStore.toast(msg, 'error');
     }
   };
 
   const openNewConversationModal = async () => {
     setShowNewModal(true);
+    const state = appStore.getState();
+    if (appStore.isFresh(state.studentsDirectoryFetchedAt, 60_000) && state.studentsDirectoryIds.length > 0) {
+      return;
+    }
     try {
-      const res = await api.discoverStudents({});
-      setDirectory(res.students);
+      const res = await appStore.dedupe('students:dir', () => api.discoverStudents({}));
+      appStore.upsertUsers(res.students, true);
     } catch {
-      // Ignore
+      // Ignore directory fetch error
     }
   };
 
@@ -200,13 +227,15 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
         title: selectedIds.length > 1 ? groupTitle || 'Campus Study Group' : undefined,
         participantIds: selectedIds,
       });
-      setConversations((prev) => [res.conversation, ...prev.filter((c) => c.id !== res.conversation.id)]);
+      appStore.upsertConversation(res.conversation);
       setActiveConvId(res.conversation.id);
       setShowNewModal(false);
       setSelectedIds([]);
       setGroupTitle('');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to start conversation.');
+      const msg = err instanceof Error ? err.message : 'Failed to start conversation.';
+      setError(msg);
+      appStore.toast(msg, 'error');
     }
   };
 
@@ -228,7 +257,7 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
     );
   }
 
-  const activeConv = conversations.find((c) => c.id === activeConvId) ?? null;
+  const activeConv = activeConvId ? conversationsById[activeConvId] ?? null : null;
 
   return (
     <div className="bg-white border border-neutral-200 rounded-2xl overflow-hidden grid grid-cols-1 md:grid-cols-12 min-h-[540px]">

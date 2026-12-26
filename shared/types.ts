@@ -48,10 +48,36 @@ export interface Course {
   level: number;
 }
 
+export type SocialPlatform =
+  | 'github'
+  | 'linkedin'
+  | 'x'
+  | 'portfolio'
+  | 'instagram'
+  | 'youtube'
+  | 'other';
+
+export interface SocialLinkItem {
+  platform: SocialPlatform;
+  label?: string;
+  url: string;
+}
+
+export interface CertificationItem {
+  id: string;
+  title: string;
+  issuer: string;
+  year: string;
+  credentialUrl?: string;
+}
+
 export interface PublicUserProfile {
   id: string;
   handle: string;
   displayName: string;
+  headline?: string;
+  pronouns?: string;
+  location?: string;
   universityId: string;
   universityName?: string;
   universityShortName?: string;
@@ -59,9 +85,13 @@ export interface PublicUserProfile {
   facultyName?: string;
   departmentId: string;
   departmentName?: string;
+  departmentCustom?: string;
   level: number;
   bio: string;
   interests: string[];
+  skills?: string[];
+  socialLinks?: SocialLinkItem[];
+  certifications?: CertificationItem[];
   avatarUrl: string;
   coverUrl: string;
   visibility: ProfileVisibility;

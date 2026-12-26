@@ -16,16 +16,13 @@ import {
   User,
 } from 'lucide-react';
 import type {
-  AuthenticatedSessionUser,
   AuthTokensResponse,
-  Department,
-  Faculty,
   PodcastEpisodeView,
   PodcastView,
-  University,
 } from '../shared/types.ts';
-import { api, getAccessToken, setSessionTokens } from './services/api.ts';
+import { api, getAccessToken, onAccessTokenChange, setSessionTokens } from './services/api.ts';
 import { realtimeClient } from './services/ws.ts';
+import { appStore, useAppStore } from './store/appStore.ts';
 import { Avatar } from './components/Avatar.tsx';
 import { AuthModal } from './components/AuthModal.tsx';
 import { FeedView } from './components/FeedView.tsx';
@@ -39,6 +36,8 @@ import { ProfileView } from './components/ProfileView.tsx';
 import { AdminConsoleView } from './components/AdminConsoleView.tsx';
 import { OfflineIndicator, PWAInstallButton, PWAInstallCard } from './components/PWAInstallPrompt.tsx';
 import { PodcastMiniPlayer, type ActivePodcastTrack } from './components/PodcastMiniPlayer.tsx';
+import { ErrorBoundary } from './components/ErrorBoundary.tsx';
+import { ToastHost } from './components/ToastHost.tsx';
 
 type NavTab =
   | 'home'
@@ -51,26 +50,56 @@ type NavTab =
   | 'profile'
   | 'admin';
 
+const VALID_TABS = new Set<NavTab>([
+  'home',
+  'explore',
+  'communities',
+  'engagement',
+  'marketplace',
+  'messages',
+  'notifications',
+  'profile',
+  'admin',
+]);
+
 type CommunitiesSection = 'communities' | 'studyrooms' | 'library' | 'careers' | 'events';
 type EngagementSection = 'storymode' | 'podcasts' | 'challenges';
 
+function readInitialRoute(): { tab: NavTab; communitiesSection: CommunitiesSection; roomId: string | null } {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const roomParam = params.get('room');
+    if (roomParam) {
+      return { tab: 'communities', communitiesSection: 'studyrooms', roomId: roomParam };
+    }
+    const tabParam = params.get('tab') as NavTab | null;
+    if (tabParam && VALID_TABS.has(tabParam)) {
+      return { tab: tabParam, communitiesSection: 'communities', roomId: null };
+    }
+  } catch {
+    // Ignore query parse failures
+  }
+  return { tab: 'home', communitiesSection: 'communities', roomId: null };
+}
+
 export default function App() {
-  const [activeTab, setActiveTab] = useState<NavTab>('home');
-  const [communitiesSection, setCommunitiesSection] = useState<CommunitiesSection>('communities');
-  const [pendingStudyRoomId, setPendingStudyRoomId] = useState<string | null>(null);
+  const initialRoute = readInitialRoute();
+  const [activeTab, setActiveTab] = useState<NavTab>(initialRoute.tab);
+  const [communitiesSection, setCommunitiesSection] = useState<CommunitiesSection>(initialRoute.communitiesSection);
+  const [pendingStudyRoomId, setPendingStudyRoomId] = useState<string | null>(initialRoute.roomId);
   const [engagementSection, setEngagementSection] = useState<EngagementSection>('storymode');
 
-  const [currentUser, setCurrentUser] = useState<AuthenticatedSessionUser | null>(null);
+  const currentUser = useAppStore((s) => s.currentUser);
+  const universities = useAppStore((s) => s.universities);
+  const faculties = useAppStore((s) => s.faculties);
+  const departments = useAppStore((s) => s.departments);
+  const unreadNotifications = useAppStore((s) => s.unreadNotifications);
+  const onlineUserIds = useAppStore((s) => s.onlineUserIds);
+  const wsStatus = useAppStore((s) => s.wsStatus);
+
   const [verificationCodePreview, setVerificationCodePreview] = useState<string | null>(null);
-
-  const [universities, setUniversities] = useState<University[]>([]);
-  const [faculties, setFaculties] = useState<Faculty[]>([]);
-  const [departments, setDepartments] = useState<Department[]>([]);
-
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [authModalMode, setAuthModalMode] = useState<'login' | 'register'>('register');
-  const [unreadNotifications, setUnreadNotifications] = useState(0);
-  const [onlineUserIds, setOnlineUserIds] = useState<string[]>([]);
   const [dmTargetUserId, setDmTargetUserId] = useState<string | null>(null);
 
   // Global minimized podcast player state (persists across tabs)
@@ -82,68 +111,131 @@ export default function App() {
   const [podcastCurrentTime, setPodcastCurrentTime] = useState(0);
   const [podcastDuration, setPodcastDuration] = useState(0);
 
-  const loadAcademicDirectory = useCallback(async () => {
+  const navigateTab = useCallback((nextTab: NavTab, opts?: { replace?: boolean; roomId?: string | null }) => {
+    setActiveTab(nextTab);
     try {
-      const res = await api.getUniversities();
-      setUniversities(res.universities);
-      setFaculties(res.faculties);
-      setDepartments(res.departments);
+      const url = new URL(window.location.href);
+      if (nextTab === 'home') {
+        url.searchParams.delete('tab');
+      } else {
+        url.searchParams.set('tab', nextTab);
+      }
+      if (opts?.roomId) {
+        url.searchParams.set('room', opts.roomId);
+      } else if (nextTab !== 'communities') {
+        url.searchParams.delete('room');
+      }
+      // Preserve ?post=<id> only when navigating to home directly on mount
+      if (nextTab !== 'home') {
+        url.searchParams.delete('post');
+      }
+      const nextUrl = `${url.pathname}${url.search}`;
+      if (opts?.replace) {
+        window.history.replaceState({ tab: nextTab }, '', nextUrl);
+      } else if (`${window.location.pathname}${window.location.search}` !== nextUrl) {
+        window.history.pushState({ tab: nextTab }, '', nextUrl);
+      }
+    } catch {
+      // Ignore History API restriction
+    }
+  }, []);
+
+  // Support Android/iOS/Browser Back & Forward buttons across tabs
+  useEffect(() => {
+    const handlePopState = () => {
+      const route = readInitialRoute();
+      setActiveTab(route.tab);
+      if (route.roomId) {
+        setCommunitiesSection('studyrooms');
+        setPendingStudyRoomId(route.roomId);
+      }
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  const loadAcademicDirectory = useCallback(async (force = false) => {
+    if (!force && appStore.isFresh(appStore.getState().academicFetchedAt, 5 * 60_000)) {
+      return;
+    }
+    try {
+      const res = await appStore.dedupe('universities', () => api.getUniversities());
+      appStore.setAcademicDirectory(res.universities, res.faculties, res.departments);
     } catch {
       // Directory retry handled gracefully
     }
   }, []);
 
+  // Initial bootstrap: directory + silent session restore
   useEffect(() => {
     void loadAcademicDirectory();
     api
       .restoreSession()
       .then((user) => {
-        if (user) {
-          setCurrentUser(user);
-        }
+        appStore.setCurrentUser(user);
       })
-      .catch(() => {});
-
-    // Handle direct Study Room invite links (?room=<id>)
-    try {
-      const params = new URLSearchParams(window.location.search);
-      const roomParam = params.get('room');
-      if (roomParam) {
-        setPendingStudyRoomId(roomParam);
-        setCommunitiesSection('studyrooms');
-        setActiveTab('communities');
-      }
-    } catch {
-      // Ignore query parse failures
-    }
+      .catch(() => {
+        appStore.markSessionRestored();
+      });
   }, [loadAcademicDirectory]);
 
-  // Connect WebSocket when authenticated
+  // Keep WebSocket authenticated with freshly rotated access tokens
   useEffect(() => {
+    return onAccessTokenChange((newToken) => {
+      realtimeClient.updateToken(newToken);
+    });
+  }, []);
+
+  // Single root WebSocket subscription feeding normalized store state
+  useEffect(() => {
+    const unsubStatus = realtimeClient.subscribeStatus((status) => {
+      appStore.setWsStatus(status);
+    });
+
     const token = getAccessToken();
     if (!currentUser || !token) {
       realtimeClient.disconnect();
-      return;
+      return () => {
+        unsubStatus();
+      };
     }
 
     realtimeClient.connect(token);
-    api
-      .getNotifications()
-      .then((res) => setUnreadNotifications(res.unreadCount))
+
+    // Hydrate initial unread count & notifications once at root
+    void appStore
+      .dedupe('notifications:init', () => api.getNotifications())
+      .then((res) => {
+        appStore.setNotificationsSnapshot(res.notifications, res.unreadCount, res.preferences);
+      })
       .catch(() => {});
 
-    const unsub = realtimeClient.subscribe((evt) => {
+    const unsubEvents = realtimeClient.subscribe((evt) => {
       if (evt.type === 'presence:sync') {
-        setOnlineUserIds(evt.onlineUserIds);
+        appStore.setOnlineUserIds(evt.onlineUserIds);
       } else if (evt.type === 'notification:new') {
-        setUnreadNotifications((c) => c + 1);
+        appStore.prependNotification(evt.notification);
+        appStore.toast(evt.notification.title, 'info', 4000);
+      } else if (evt.type === 'message:new') {
+        appStore.appendMessageIdempotent(evt.conversationId, evt.message, currentUser.id);
+        if (!appStore.getState().conversationsById[evt.conversationId]) {
+          void api
+            .getConversations()
+            .then((res) => appStore.setConversations(res.conversations))
+            .catch(() => {});
+        }
+      } else if (evt.type === 'message:read') {
+        appStore.markMessageReadByUser(evt.conversationId, evt.userId);
+      } else if (evt.type === 'message:deleted') {
+        appStore.markMessageDeleted(evt.conversationId, evt.messageId);
       }
     });
 
     return () => {
-      unsub();
+      unsubStatus();
+      unsubEvents();
     };
-  }, [currentUser]);
+  }, [currentUser?.id]);
 
   const persistEpisodeProgress = useCallback(
     (episodeId: string, seconds: number) => {
@@ -230,9 +322,10 @@ export default function App() {
 
   const handleAuthenticated = (auth: AuthTokensResponse, codePreview?: string) => {
     setSessionTokens(auth.accessToken);
-    setCurrentUser(auth.user);
+    appStore.setCurrentUser(auth.user);
     setVerificationCodePreview(codePreview ?? null);
     setShowAuthModal(false);
+    appStore.toast(`Welcome back, ${auth.user.displayName}.`, 'success');
   };
 
   const handleLogout = async () => {
@@ -243,40 +336,40 @@ export default function App() {
     }
     setSessionTokens(null);
     realtimeClient.disconnect();
-    setCurrentUser(null);
-    setUnreadNotifications(0);
-    setActiveTab('home');
+    appStore.clearUserScopedState();
+    navigateTab('home', { replace: true });
+    appStore.toast('Signed out safely.', 'info');
   };
 
   const openDirectMessage = (targetUserId: string) => {
     setDmTargetUserId(targetUserId);
-    setActiveTab('messages');
+    navigateTab('messages');
   };
 
   const handleOpenStudyRoom = (roomId: string) => {
     setPendingStudyRoomId(roomId);
     setCommunitiesSection('studyrooms');
-    setActiveTab('communities');
+    navigateTab('communities', { roomId });
   };
 
   const handleNavigateFromNotification = (targetTab: string, targetId?: string | null) => {
     if (targetTab === 'study_room') {
       if (targetId) setPendingStudyRoomId(targetId);
       setCommunitiesSection('studyrooms');
-      setActiveTab('communities');
+      navigateTab('communities', { roomId: targetId ?? null });
       return;
     }
     if (targetTab === 'podcasts') {
       setEngagementSection('podcasts');
-      setActiveTab('engagement');
+      navigateTab('engagement');
       return;
     }
     if (targetTab === 'communities') {
       setCommunitiesSection('communities');
-      setActiveTab('communities');
+      navigateTab('communities');
       return;
     }
-    setActiveTab((targetTab as NavTab) || 'home');
+    navigateTab(VALID_TABS.has(targetTab as NavTab) ? (targetTab as NavTab) : 'home');
   };
 
   const isAdmin = Boolean(
@@ -313,12 +406,8 @@ export default function App() {
           }
           setIsPodcastPlaying(false);
         }}
-        onPause={() => {
-          setIsPodcastPlaying(false);
-        }}
-        onPlay={() => {
-          setIsPodcastPlaying(true);
-        }}
+        onPause={() => setIsPodcastPlaying(false)}
+        onPlay={() => setIsPodcastPlaying(true)}
       />
 
       {/* Desktop & Mobile Top Navigation Bar (Strict 3-zone contract) */}
@@ -326,7 +415,7 @@ export default function App() {
         {/* Zone 1: Brand Wordmark */}
         <button
           type="button"
-          onClick={() => setActiveTab('home')}
+          onClick={() => navigateTab('home')}
           className="font-display text-lg font-extrabold tracking-tight text-neutral-950 whitespace-nowrap shrink-0 flex items-center gap-2"
         >
           <span className="inline-block w-2.5 h-2.5 rounded-sm bg-emerald-800" aria-hidden="true" />
@@ -347,7 +436,7 @@ export default function App() {
             <button
               key={item.id}
               type="button"
-              onClick={() => setActiveTab(item.id)}
+              onClick={() => navigateTab(item.id)}
               className={`whitespace-nowrap shrink-0 py-1 transition-colors border-b-2 ${
                 activeTab === item.id
                   ? 'text-emerald-800 border-emerald-800 font-semibold'
@@ -364,7 +453,7 @@ export default function App() {
           {currentUser ? (
             <button
               type="button"
-              onClick={() => setActiveTab('profile')}
+              onClick={() => navigateTab('profile')}
               className="min-h-[40px] inline-flex items-center gap-2 px-2.5 py-1 rounded-xl hover:bg-neutral-100 transition-colors whitespace-nowrap shrink-0"
             >
               <Avatar name={currentUser.displayName} src={currentUser.avatarUrl} size="sm" />
@@ -420,7 +509,7 @@ export default function App() {
                   <button
                     key={nav.id}
                     type="button"
-                    onClick={() => setActiveTab(nav.id)}
+                    onClick={() => navigateTab(nav.id)}
                     className={`w-full min-h-[42px] flex items-center gap-3 px-3.5 py-2 rounded-xl text-xs font-medium transition-colors ${
                       active ? 'bg-emerald-800 text-white font-semibold' : 'text-neutral-700 hover:bg-neutral-100'
                     }`}
@@ -442,6 +531,9 @@ export default function App() {
                   ? `${currentUser.facultyName} · ${currentUser.departmentName}`
                   : 'Launching across Nigerian & African university campuses'}
               </p>
+              {currentUser && wsStatus === 'reconnecting' && (
+                <p className="text-[11px] text-amber-700 pt-1">Reconnecting live updates...</p>
+              )}
               {!currentUser && (
                 <button
                   type="button"
@@ -469,7 +561,7 @@ export default function App() {
               type="button"
               onClick={() => {
                 setCommunitiesSection('studyrooms');
-                setActiveTab('communities');
+                navigateTab('communities');
               }}
               className={`min-h-[36px] px-3 py-1 text-xs font-medium rounded-lg border whitespace-nowrap shrink-0 ${
                 activeTab === 'communities' && communitiesSection === 'studyrooms'
@@ -483,7 +575,7 @@ export default function App() {
               type="button"
               onClick={() => {
                 setEngagementSection('podcasts');
-                setActiveTab('engagement');
+                navigateTab('engagement');
               }}
               className={`min-h-[36px] px-3 py-1 text-xs font-medium rounded-lg border whitespace-nowrap shrink-0 ${
                 activeTab === 'engagement' && engagementSection === 'podcasts'
@@ -503,7 +595,7 @@ export default function App() {
               <button
                 key={chip.id}
                 type="button"
-                onClick={() => setActiveTab(chip.id)}
+                onClick={() => navigateTab(chip.id)}
                 className={`min-h-[36px] px-3 py-1 text-xs font-medium rounded-lg border whitespace-nowrap shrink-0 ${
                   activeTab === chip.id
                     ? 'bg-neutral-950 text-white border-neutral-950'
@@ -515,120 +607,122 @@ export default function App() {
             ))}
           </div>
 
-          {activeTab === 'home' && (
-            <FeedView
-              currentUser={currentUser}
-              universities={universities}
-              onOpenStudyRoom={handleOpenStudyRoom}
-              onRequireAuth={() => {
-                setAuthModalMode('register');
-                setShowAuthModal(true);
-              }}
-            />
-          )}
+          <ErrorBoundary resetKey={activeTab}>
+            {activeTab === 'home' && (
+              <FeedView
+                currentUser={currentUser}
+                universities={universities}
+                onOpenStudyRoom={handleOpenStudyRoom}
+                onRequireAuth={() => {
+                  setAuthModalMode('register');
+                  setShowAuthModal(true);
+                }}
+              />
+            )}
 
-          {activeTab === 'explore' && (
-            <ExploreView
-              currentUser={currentUser}
-              universities={universities}
-              faculties={faculties}
-              departments={departments}
-              onRequireAuth={() => {
-                setAuthModalMode('register');
-                setShowAuthModal(true);
-              }}
-              onStartDirectMessage={openDirectMessage}
-            />
-          )}
+            {activeTab === 'explore' && (
+              <ExploreView
+                currentUser={currentUser}
+                universities={universities}
+                faculties={faculties}
+                departments={departments}
+                onRequireAuth={() => {
+                  setAuthModalMode('register');
+                  setShowAuthModal(true);
+                }}
+                onStartDirectMessage={openDirectMessage}
+              />
+            )}
 
-          {activeTab === 'communities' && (
-            <CommunitiesHub
-              currentUser={currentUser}
-              universities={universities}
-              faculties={faculties}
-              departments={departments}
-              initialSection={communitiesSection}
-              initialStudyRoomId={pendingStudyRoomId}
-              onClearInitialStudyRoom={() => setPendingStudyRoomId(null)}
-              onNavigateFeed={() => setActiveTab('home')}
-              onRequireAuth={() => {
-                setAuthModalMode('register');
-                setShowAuthModal(true);
-              }}
-            />
-          )}
+            {activeTab === 'communities' && (
+              <CommunitiesHub
+                currentUser={currentUser}
+                universities={universities}
+                faculties={faculties}
+                departments={departments}
+                initialSection={communitiesSection}
+                initialStudyRoomId={pendingStudyRoomId}
+                onClearInitialStudyRoom={() => setPendingStudyRoomId(null)}
+                onNavigateFeed={() => navigateTab('home')}
+                onRequireAuth={() => {
+                  setAuthModalMode('register');
+                  setShowAuthModal(true);
+                }}
+              />
+            )}
 
-          {activeTab === 'engagement' && (
-            <EngagementHub
-              currentUser={currentUser}
-              initialSection={engagementSection}
-              activePodcastTrack={activePodcastTrack}
-              isPodcastPlaying={isPodcastPlaying}
-              podcastCurrentTime={podcastCurrentTime}
-              onPlayPodcastEpisode={handlePlayPodcastEpisode}
-              onRequireAuth={() => {
-                setAuthModalMode('register');
-                setShowAuthModal(true);
-              }}
-            />
-          )}
+            {activeTab === 'engagement' && (
+              <EngagementHub
+                currentUser={currentUser}
+                initialSection={engagementSection}
+                activePodcastTrack={activePodcastTrack}
+                isPodcastPlaying={isPodcastPlaying}
+                podcastCurrentTime={podcastCurrentTime}
+                onPlayPodcastEpisode={handlePlayPodcastEpisode}
+                onRequireAuth={() => {
+                  setAuthModalMode('register');
+                  setShowAuthModal(true);
+                }}
+              />
+            )}
 
-          {activeTab === 'marketplace' && (
-            <MarketplaceView
-              currentUser={currentUser}
-              universities={universities}
-              onRequireAuth={() => {
-                setAuthModalMode('register');
-                setShowAuthModal(true);
-              }}
-              onContactSeller={openDirectMessage}
-            />
-          )}
+            {activeTab === 'marketplace' && (
+              <MarketplaceView
+                currentUser={currentUser}
+                universities={universities}
+                onRequireAuth={() => {
+                  setAuthModalMode('register');
+                  setShowAuthModal(true);
+                }}
+                onContactSeller={openDirectMessage}
+              />
+            )}
 
-          {activeTab === 'messages' && (
-            <MessagesView
-              currentUser={currentUser}
-              initialTargetUserId={dmTargetUserId}
-              onlineUserIds={onlineUserIds}
-              onRequireAuth={() => {
-                setAuthModalMode('login');
-                setShowAuthModal(true);
-              }}
-              onClearInitialTarget={() => setDmTargetUserId(null)}
-            />
-          )}
+            {activeTab === 'messages' && (
+              <MessagesView
+                currentUser={currentUser}
+                initialTargetUserId={dmTargetUserId}
+                onlineUserIds={onlineUserIds}
+                onRequireAuth={() => {
+                  setAuthModalMode('login');
+                  setShowAuthModal(true);
+                }}
+                onClearInitialTarget={() => setDmTargetUserId(null)}
+              />
+            )}
 
-          {activeTab === 'notifications' && (
-            <NotificationsView
-              currentUser={currentUser}
-              onRequireAuth={() => {
-                setAuthModalMode('login');
-                setShowAuthModal(true);
-              }}
-              onNavigateTab={handleNavigateFromNotification}
-              onUnreadCountChange={setUnreadNotifications}
-            />
-          )}
+            {activeTab === 'notifications' && (
+              <NotificationsView
+                currentUser={currentUser}
+                onRequireAuth={() => {
+                  setAuthModalMode('login');
+                  setShowAuthModal(true);
+                }}
+                onNavigateTab={handleNavigateFromNotification}
+                onUnreadCountChange={() => {}}
+              />
+            )}
 
-          {activeTab === 'profile' && (
-            <ProfileView
-              currentUser={currentUser}
-              verificationCodePreview={verificationCodePreview}
-              onUserUpdated={(u) => setCurrentUser(u)}
-              onLogout={() => void handleLogout()}
-              onRequireAuth={() => {
-                setAuthModalMode('login');
-                setShowAuthModal(true);
-              }}
-            />
-          )}
+            {activeTab === 'profile' && (
+              <ProfileView
+                currentUser={currentUser}
+                verificationCodePreview={verificationCodePreview}
+                onUserUpdated={(u) => appStore.setCurrentUser(u)}
+                onLogout={() => void handleLogout()}
+                onRequireAuth={() => {
+                  setAuthModalMode('login');
+                  setShowAuthModal(true);
+                }}
+              />
+            )}
 
-          {activeTab === 'admin' && (
-            <AdminConsoleView
-              currentUser={currentUser}
-              onUniversitiesUpdated={() => void loadAcademicDirectory()}
-            />
-          )}
+            {activeTab === 'admin' && (
+              <AdminConsoleView
+                currentUser={currentUser}
+                onUniversitiesUpdated={() => void loadAcademicDirectory(true)}
+              />
+            )}
+          </ErrorBoundary>
         </main>
       </div>
 
@@ -643,7 +737,7 @@ export default function App() {
         onSkip={handleSkipPodcast}
         onOpenPodcasts={() => {
           setEngagementSection('podcasts');
-          setActiveTab('engagement');
+          navigateTab('engagement');
         }}
         onClose={handleDismissMiniPlayer}
       />
@@ -665,7 +759,7 @@ export default function App() {
             <button
               key={tab.id}
               type="button"
-              onClick={() => setActiveTab(tab.id)}
+              onClick={() => navigateTab(tab.id)}
               className={`min-h-[48px] flex flex-col items-center justify-center gap-0.5 ${
                 active ? 'text-emerald-800' : 'text-neutral-500'
               }`}
@@ -686,6 +780,7 @@ export default function App() {
         onClose={() => setShowAuthModal(false)}
         onAuthenticated={handleAuthenticated}
       />
+      <ToastHost />
       <OfflineIndicator />
     </div>
   );

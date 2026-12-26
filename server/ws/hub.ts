@@ -71,13 +71,22 @@ export class RealtimeHub {
           if (msg.type === 'room:join' && typeof msg.roomId === 'string') {
             const room = this.store.data.studyRooms.find((r) => r.id === msg.roomId);
             if (room && (room.isPublic || room.memberIds.includes(ws.userId) || room.invitedUserIds.includes(ws.userId))) {
+              const prevRoomId = ws.studyRoomId;
               ws.studyRoomId = room.id;
+              if (prevRoomId && prevRoomId !== room.id) {
+                this.broadcastRoomPresence(prevRoomId);
+              }
+              this.broadcastRoomPresence(room.id);
             }
             return;
           }
 
           if (msg.type === 'room:leave') {
+            const prevRoomId = ws.studyRoomId;
             ws.studyRoomId = undefined;
+            if (prevRoomId) {
+              this.broadcastRoomPresence(prevRoomId);
+            }
             return;
           }
 
@@ -105,6 +114,8 @@ export class RealtimeHub {
       });
 
       ws.on('close', () => {
+        const prevRoomId = ws.studyRoomId;
+        ws.studyRoomId = undefined;
         if (ws.userId) {
           const set = this.clientsByUser.get(ws.userId);
           if (set) {
@@ -115,6 +126,9 @@ export class RealtimeHub {
               this.broadcastPresence();
             }
           }
+        }
+        if (prevRoomId) {
+          this.broadcastRoomPresence(prevRoomId);
         }
       });
     });
@@ -165,6 +179,20 @@ export class RealtimeHub {
         client.send(serialized);
       }
     }
+  }
+
+  private broadcastRoomPresence(roomId: string): void {
+    const activeIds = new Set<string>();
+    for (const client of this.wss.clients as Set<ClientSocket>) {
+      if (client.readyState === WebSocket.OPEN && client.studyRoomId === roomId && client.userId) {
+        activeIds.add(client.userId);
+      }
+    }
+    this.emitToStudyRoom(roomId, {
+      type: 'room:presence',
+      roomId,
+      userIds: Array.from(activeIds),
+    });
   }
 
   private broadcastPresence(): void {

@@ -33,6 +33,7 @@ import type {
 } from '../../shared/types.ts';
 import { api } from '../services/api.ts';
 import { realtimeClient } from '../services/ws.ts';
+import { appStore } from '../store/appStore.ts';
 import { Avatar } from './Avatar.tsx';
 
 interface StudyRoomsViewProps {
@@ -68,6 +69,7 @@ export const StudyRoomsView: React.FC<StudyRoomsViewProps> = ({
   const [notice, setNotice] = useState('');
   const [isOnline, setIsOnline] = useState(() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
   const [queuedStrokeCount, setQueuedStrokeCount] = useState(0);
+  const [roomPresenceIds, setRoomPresenceIds] = useState<string[]>([]);
 
   // Create room form
   const [showCreate, setShowCreate] = useState(false);
@@ -238,11 +240,27 @@ export const StudyRoomsView: React.FC<StudyRoomsViewProps> = ({
     };
   }, [activeRoom?.id, flushOfflineQueue]);
 
-  // Real-time room updates over WebSocket
+  // Real-time room updates + presence + reconnect reconciliation over WebSocket
   useEffect(() => {
-    if (!activeRoom) return;
+    if (!activeRoom) {
+      setRoomPresenceIds([]);
+      return;
+    }
+    const targetRoomId = activeRoom.id;
     const unsub = realtimeClient.subscribe((evt) => {
-      if (evt.type === 'room:whiteboard:strokes' && evt.roomId === activeRoom.id) {
+      if (evt.type === 'room:presence' && evt.roomId === targetRoomId) {
+        setRoomPresenceIds(evt.userIds);
+      } else if (evt.type === 'auth:ok') {
+        // Reconcile strokes/docs/chat missed during a brief socket drop
+        void api
+          .getStudyRoom(targetRoomId)
+          .then((res) => {
+            setActiveRoom((prev) => (prev && prev.id === targetRoomId ? res.room : prev));
+            persistRoomCache(res.room);
+          })
+          .catch(() => {});
+        void flushOfflineQueue(targetRoomId);
+      } else if (evt.type === 'room:whiteboard:strokes' && evt.roomId === targetRoomId) {
         setActiveRoom((prev) => {
           if (!prev) return prev;
           const existingIds = new Set(prev.whiteboardStrokes.map((s) => s.id));
@@ -251,14 +269,14 @@ export const StudyRoomsView: React.FC<StudyRoomsViewProps> = ({
           persistRoomCache(next);
           return next;
         });
-      } else if (evt.type === 'room:whiteboard:clear' && evt.roomId === activeRoom.id) {
+      } else if (evt.type === 'room:whiteboard:clear' && evt.roomId === targetRoomId) {
         setActiveRoom((prev) => {
           if (!prev) return prev;
           const next = { ...prev, whiteboardStrokes: [] };
           persistRoomCache(next);
           return next;
         });
-      } else if (evt.type === 'room:doc:updated' && evt.roomId === activeRoom.id) {
+      } else if (evt.type === 'room:doc:updated' && evt.roomId === targetRoomId) {
         setActiveRoom((prev) => {
           if (!prev) return prev;
           const rest = prev.documents.filter((d) => d.id !== evt.doc.id);
@@ -266,7 +284,7 @@ export const StudyRoomsView: React.FC<StudyRoomsViewProps> = ({
           persistRoomCache(next);
           return next;
         });
-      } else if (evt.type === 'room:voicenote:added' && evt.roomId === activeRoom.id) {
+      } else if (evt.type === 'room:voicenote:added' && evt.roomId === targetRoomId) {
         setActiveRoom((prev) => {
           if (!prev) return prev;
           if (prev.voiceNotes.some((v) => v.id === evt.voiceNote.id)) return prev;
@@ -274,7 +292,7 @@ export const StudyRoomsView: React.FC<StudyRoomsViewProps> = ({
           persistRoomCache(next);
           return next;
         });
-      } else if (evt.type === 'room:chat:message' && evt.roomId === activeRoom.id) {
+      } else if (evt.type === 'room:chat:message' && evt.roomId === targetRoomId) {
         setActiveRoom((prev) => {
           if (!prev) return prev;
           if (prev.messages.some((m) => m.id === evt.message.id)) return prev;
@@ -285,7 +303,7 @@ export const StudyRoomsView: React.FC<StudyRoomsViewProps> = ({
       }
     });
     return unsub;
-  }, [activeRoom?.id, persistRoomCache]);
+  }, [activeRoom?.id, persistRoomCache, flushOfflineQueue]);
 
   // Render canvas whenever strokes change
   const drawStrokesOnCanvas = useCallback(
@@ -499,8 +517,14 @@ export const StudyRoomsView: React.FC<StudyRoomsViewProps> = ({
       return;
     }
     setShowInviteModal(true);
+    const state = appStore.getState();
+    if (appStore.isFresh(state.studentsDirectoryFetchedAt, 60_000) && state.studentsDirectoryIds.length > 0) {
+      setPeerDirectory(state.studentsDirectoryIds.map((id) => state.usersById[id]).filter(Boolean));
+      return;
+    }
     try {
-      const res = await api.discoverStudents({});
+      const res = await appStore.dedupe('students:dir', () => api.discoverStudents({}));
+      appStore.upsertUsers(res.students, true);
       setPeerDirectory(res.students);
     } catch {
       // Ignore
@@ -622,8 +646,10 @@ export const StudyRoomsView: React.FC<StudyRoomsViewProps> = ({
                 &larr; All Study Rooms
               </button>
               <h2 className="font-display text-lg font-bold text-neutral-950">{activeRoom.title}</h2>
-              <p className="text-xs text-neutral-500 mt-0.5">
-                {activeRoom.courseCode} · {activeRoom.members.length} members · Hosted by {activeRoom.creator.displayName}
+              <p className="text-xs text-neutral-500 mt-0.5 tabular-nums">
+                {activeRoom.courseCode} · {activeRoom.members.length} members
+                {roomPresenceIds.length > 0 ? ` · ${roomPresenceIds.length} active here` : ''} · Hosted by{' '}
+                {activeRoom.creator.displayName}
               </p>
             </div>
 

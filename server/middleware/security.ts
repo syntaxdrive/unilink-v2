@@ -9,6 +9,17 @@ export interface AuthenticatedRequest extends Request {
 
 const RATE_BUCKETS = new Map<string, { count: number; resetAt: number }>();
 
+const RATE_PRUNE_INTERVAL_MS = 5 * 60_000;
+const ratePruneTimer = setInterval(() => {
+  const now = Date.now();
+  for (const [key, bucket] of RATE_BUCKETS) {
+    if (bucket.resetAt <= now) {
+      RATE_BUCKETS.delete(key);
+    }
+  }
+}, RATE_PRUNE_INTERVAL_MS);
+ratePruneTimer.unref?.();
+
 export function securityHeaders(_req: Request, res: Response, next: NextFunction): void {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -166,13 +177,17 @@ function collectAllowedHosts(req: Request): Set<string> {
   if (forwardedHost) hosts.add(forwardedHost);
   if (host) hosts.add(host);
 
-  for (const envUrl of [process.env.ALLOWED_ORIGIN, process.env.APP_URL]) {
-    if (!envUrl) continue;
-    try {
-      const parsed = new URL(envUrl.trim());
-      if (parsed.host) hosts.add(parsed.host.toLowerCase());
-    } catch {
-      // Ignore malformed optional env URL
+  for (const rawEntry of [process.env.ALLOWED_ORIGIN, process.env.APP_URL]) {
+    if (!rawEntry) continue;
+    for (const envUrl of rawEntry.split(',')) {
+      const cleaned = envUrl.trim();
+      if (!cleaned) continue;
+      try {
+        const parsed = new URL(cleaned);
+        if (parsed.host) hosts.add(parsed.host.toLowerCase());
+      } catch {
+        // Ignore malformed optional env URL
+      }
     }
   }
   return hosts;

@@ -1,4 +1,5 @@
 import type {
+  CertificationItem,
   CommunityCategory,
   NotificationPreferences,
   NotificationType,
@@ -7,6 +8,7 @@ import type {
   ProfileVisibility,
   ReactionType,
   ResourceType,
+  SocialLinkItem,
   StoryChapterView,
   StoryNodeView,
   StudyRoomDoc,
@@ -80,12 +82,19 @@ export interface UserProfileRecord {
   userId: string;
   handle: string;
   displayName: string;
+  headline?: string;
+  pronouns?: string;
+  location?: string;
   universityId: string;
   facultyId: string;
   departmentId: string;
+  departmentCustom?: string;
   level: number;
   bio: string;
   interests: string[];
+  skills?: string[];
+  socialLinks?: SocialLinkItem[];
+  certifications?: CertificationItem[];
   avatarUrl: string;
   coverUrl: string;
   visibility: ProfileVisibility;

@@ -49,7 +49,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = fa
                   <h3 className="font-display text-sm font-bold text-neutral-950">
                     {isIOS ? 'Install UniLink on iPhone / iPad' : 'Install UniLink Mobile App'}
                   </h3>
-                  <p className="text-[11px] text-neutral-500">Runs full-screen with fast campus loading</p>
+                  <p className="text-[11px] text-neutral-500">Full-screen, offline-ready, tiny size — no app store needed</p>
                 </div>
               </div>
               <button
@@ -142,8 +142,8 @@ export const PWAInstallCard: React.FC = () => {
         <div className="flex items-center gap-2">
           <img src="/pwa-192x192.png" alt="UniLink app icon" className="w-8 h-8 rounded-lg shrink-0" />
           <div>
-            <p className="text-xs font-semibold text-neutral-950">Get the Mobile App</p>
-            <p className="text-[11px] text-neutral-500">Android &amp; iOS Home Screen</p>
+            <p className="text-xs font-semibold text-neutral-950">Install Free App</p>
+            <p className="text-[11px] text-neutral-500">Full-screen · No store needed</p>
           </div>
         </div>
         <button

@@ -667,8 +667,37 @@ export function createAuthRouter(store: DatabaseStore): ExpressRouter {
     if (typeof req.body?.displayName === 'string' && req.body.displayName.trim().length >= 2) {
       profile.displayName = sanitizeString(req.body.displayName, 80);
     }
+    if (typeof req.body?.headline === 'string') {
+      profile.headline = sanitizeString(req.body.headline, 120);
+    }
+    if (typeof req.body?.pronouns === 'string') {
+      profile.pronouns = sanitizeString(req.body.pronouns, 32);
+    }
+    if (typeof req.body?.location === 'string') {
+      profile.location = sanitizeString(req.body.location, 80);
+    }
     if (typeof req.body?.bio === 'string') {
-      profile.bio = sanitizeString(req.body.bio, 320);
+      profile.bio = sanitizeString(req.body.bio, 500);
+    }
+    if (typeof req.body?.facultyId === 'string') {
+      const validFaculty = store.data.faculties.find(
+        (f) => f.id === req.body.facultyId && f.universityId === profile.universityId,
+      );
+      if (validFaculty) {
+        profile.facultyId = validFaculty.id;
+      }
+    }
+    if (typeof req.body?.departmentId === 'string') {
+      const validDept = store.data.departments.find(
+        (d) => d.id === req.body.departmentId && d.universityId === profile.universityId,
+      );
+      if (validDept) {
+        profile.departmentId = validDept.id;
+        profile.facultyId = validDept.facultyId;
+      }
+    }
+    if (typeof req.body?.departmentCustom === 'string') {
+      profile.departmentCustom = sanitizeString(req.body.departmentCustom, 80);
     }
     if (typeof req.body?.level === 'number' && req.body.level >= 100 && req.body.level <= 700) {
       profile.level = req.body.level;
@@ -677,7 +706,63 @@ export function createAuthRouter(store: DatabaseStore): ExpressRouter {
       profile.interests = req.body.interests
         .map((i: unknown) => sanitizeString(i, 32))
         .filter(Boolean)
-        .slice(0, 10);
+        .slice(0, 12);
+    }
+    if (Array.isArray(req.body?.skills)) {
+      profile.skills = req.body.skills
+        .map((s: unknown) => sanitizeString(s, 36))
+        .filter(Boolean)
+        .slice(0, 15);
+    }
+    if (Array.isArray(req.body?.socialLinks)) {
+      const allowedPlatforms = new Set(['github', 'linkedin', 'x', 'portfolio', 'instagram', 'youtube', 'other']);
+      profile.socialLinks = req.body.socialLinks
+        .slice(0, 8)
+        .map((item: { platform?: unknown; label?: unknown; url?: unknown }) => {
+          const rawUrl = typeof item?.url === 'string' ? item.url.trim() : '';
+          const normalizedUrl =
+            rawUrl && !/^https?:\/\//i.test(rawUrl) && rawUrl.includes('.') ? `https://${rawUrl}` : rawUrl;
+          if (!normalizedUrl || !isSafeHttpOrAssetUrl(normalizedUrl) || !/^https?:\/\//i.test(normalizedUrl)) {
+            return null;
+          }
+          const platform =
+            typeof item?.platform === 'string' && allowedPlatforms.has(item.platform)
+              ? (item.platform as 'github' | 'linkedin' | 'x' | 'portfolio' | 'instagram' | 'youtube' | 'other')
+              : 'other';
+          const label = sanitizeString(item?.label, 40);
+          return {
+            platform,
+            ...(label ? { label } : {}),
+            url: normalizedUrl.slice(0, 300),
+          };
+        })
+        .filter(Boolean) as NonNullable<typeof profile.socialLinks>;
+    }
+    if (Array.isArray(req.body?.certifications)) {
+      profile.certifications = req.body.certifications
+        .slice(0, 12)
+        .map((item: { id?: unknown; title?: unknown; issuer?: unknown; year?: unknown; credentialUrl?: unknown }, idx: number) => {
+          const title = sanitizeString(item?.title, 100);
+          const issuer = sanitizeString(item?.issuer, 80);
+          const year = sanitizeString(item?.year, 12);
+          if (!title || !issuer) return null;
+          const rawUrl = typeof item?.credentialUrl === 'string' ? item.credentialUrl.trim() : '';
+          const normalizedUrl =
+            rawUrl && !/^https?:\/\//i.test(rawUrl) && rawUrl.includes('.') ? `https://${rawUrl}` : rawUrl;
+          const safeUrl =
+            normalizedUrl && isSafeHttpOrAssetUrl(normalizedUrl) && /^https?:\/\//i.test(normalizedUrl)
+              ? normalizedUrl.slice(0, 300)
+              : undefined;
+          const id = sanitizeString(item?.id, 48) || `cert_${Date.now()}_${idx}`;
+          return {
+            id,
+            title,
+            issuer,
+            year: year || String(new Date().getFullYear()),
+            ...(safeUrl ? { credentialUrl: safeUrl } : {}),
+          };
+        })
+        .filter(Boolean) as NonNullable<typeof profile.certifications>;
     }
     if (['public', 'university_only', 'connections_only'].includes(req.body?.visibility)) {
       profile.visibility = req.body.visibility;

@@ -6,12 +6,13 @@ import type {
   NotificationView,
 } from '../../shared/types.ts';
 import { api } from '../services/api.ts';
+import { appStore, useAppStore } from '../store/appStore.ts';
 
 interface NotificationsViewProps {
   currentUser: AuthenticatedSessionUser | null;
   onRequireAuth: () => void;
   onNavigateTab: (tab: string, targetId?: string | null) => void;
-  onUnreadCountChange: (count: number) => void;
+  onUnreadCountChange?: (count: number) => void;
 }
 
 export const NotificationsView: React.FC<NotificationsViewProps> = ({
@@ -20,58 +21,74 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
   onNavigateTab,
   onUnreadCountChange,
 }) => {
-  const [items, setItems] = useState<NotificationView[]>([]);
-  const [prefs, setPrefs] = useState<NotificationPreferences>({
-    social: true,
-    messages: true,
-    marketplace: true,
-    events: true,
-    challenges: true,
-  });
+  const items = useAppStore((s) => s.notifications);
+  const prefs = useAppStore((s) => s.notificationPrefs);
+  const fetchedAt = useAppStore((s) => s.notificationsFetchedAt);
   const [showPrefs, setShowPrefs] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (force = false) => {
     if (!currentUser) {
       setLoading(false);
       return;
     }
-    setLoading(true);
+    if (!force && appStore.isFresh(appStore.getState().notificationsFetchedAt, 15_000)) {
+      return;
+    }
+    if (appStore.getState().notificationsFetchedAt === 0) {
+      setLoading(true);
+    }
     try {
-      const res = await api.getNotifications();
-      setItems(res.notifications);
-      setPrefs(res.preferences);
-      onUnreadCountChange(res.unreadCount);
-    } catch {
-      // Ignore
+      const res = await appStore.dedupe('notifications:init', () => api.getNotifications());
+      appStore.setNotificationsSnapshot(res.notifications, res.unreadCount, res.preferences);
+      onUnreadCountChange?.(res.unreadCount);
+    } catch (err) {
+      appStore.toast(err instanceof Error ? err.message : 'Unable to load notifications.', 'error');
     } finally {
       setLoading(false);
     }
   }, [currentUser, onUnreadCountChange]);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    void load(false);
+  }, [load, fetchedAt]);
 
   const markAllRead = async () => {
-    await api.markAllNotificationsRead();
-    setItems((prev) => prev.map((n) => ({ ...n, isRead: true })));
-    onUnreadCountChange(0);
+    const prevCount = appStore.getState().unreadNotifications;
+    appStore.markAllNotificationsReadLocal();
+    onUnreadCountChange?.(0);
+    try {
+      await api.markAllNotificationsRead();
+    } catch (err) {
+      onUnreadCountChange?.(prevCount);
+      appStore.toast(err instanceof Error ? err.message : 'Failed to mark notifications read.', 'error');
+      void load(true);
+    }
   };
 
   const openNotification = async (n: NotificationView) => {
     if (!n.isRead) {
-      await api.markNotificationRead(n.id);
-      setItems((prev) => prev.map((x) => (x.id === n.id ? { ...x, isRead: true } : x)));
-      onUnreadCountChange(items.filter((x) => !x.isRead && x.id !== n.id).length);
+      appStore.markNotificationReadLocal(n.id);
+      onUnreadCountChange?.(appStore.getState().unreadNotifications);
+      try {
+        await api.markNotificationRead(n.id);
+      } catch {
+        // Reconcile on next sync without blocking navigation
+      }
     }
     onNavigateTab(n.targetTab, n.targetId);
   };
 
   const togglePref = async (key: keyof NotificationPreferences) => {
+    const previous = prefs;
     const next = { ...prefs, [key]: !prefs[key] };
-    setPrefs(next);
-    await api.updateNotificationPrefs(next);
+    appStore.setNotificationPrefsLocal(next);
+    try {
+      await api.updateNotificationPrefs(next);
+    } catch (err) {
+      appStore.setNotificationPrefsLocal(previous);
+      appStore.toast(err instanceof Error ? err.message : 'Unable to update preferences.', 'error');
+    }
   };
 
   if (!currentUser) {

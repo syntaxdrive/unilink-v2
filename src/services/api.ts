@@ -46,13 +46,36 @@ import type {
 // Access token held strictly in memory; refresh token lives in an HttpOnly cookie
 let inMemoryAccessToken: string | null = null;
 let refreshPromise: Promise<AuthTokensResponse | null> | null = null;
+const tokenListeners = new Set<(token: string | null) => void>();
+
+export class ApiError extends Error {
+  public readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+export function onAccessTokenChange(listener: (token: string | null) => void): () => void {
+  tokenListeners.add(listener);
+  return () => {
+    tokenListeners.delete(listener);
+  };
+}
 
 export function getAccessToken(): string | null {
   return inMemoryAccessToken;
 }
 
 export function setSessionTokens(accessToken: string | null): void {
+  const changed = inMemoryAccessToken !== accessToken;
   inMemoryAccessToken = accessToken;
+  if (changed) {
+    for (const listener of tokenListeners) {
+      listener(accessToken);
+    }
+  }
 }
 
 async function tryRefreshSession(): Promise<AuthTokensResponse | null> {
@@ -113,10 +136,20 @@ export async function apiRequest<T>(url: string, init: RequestInit = {}, retryOn
   }
 
   const text = await res.text();
-  const payload = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  let payload: Record<string, unknown> = {};
+  if (text) {
+    try {
+      payload = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      payload = {};
+    }
+  }
 
   if (!res.ok) {
-    throw new Error(typeof payload.error === 'string' ? payload.error : `Request failed (${res.status})`);
+    throw new ApiError(
+      typeof payload.error === 'string' ? payload.error : `Request failed (${res.status})`,
+      res.status,
+    );
   }
   return payload as T;
 }
@@ -191,9 +224,28 @@ export const api = {
 
   updateProfile: (body: Partial<{
     displayName: string;
+    headline: string;
+    pronouns: string;
+    location: string;
     bio: string;
+    facultyId: string;
+    departmentId: string;
+    departmentCustom: string;
     level: number;
     interests: string[];
+    skills: string[];
+    socialLinks: Array<{
+      platform: 'github' | 'linkedin' | 'x' | 'portfolio' | 'instagram' | 'youtube' | 'other';
+      label?: string;
+      url: string;
+    }>;
+    certifications: Array<{
+      id: string;
+      title: string;
+      issuer: string;
+      year: string;
+      credentialUrl?: string;
+    }>;
     visibility: 'public' | 'university_only' | 'connections_only';
     avatarUrl: string;
     coverUrl: string;
@@ -216,7 +268,10 @@ export const api = {
     }>('/api/universities'),
 
   // Social Feed
-  getPosts: (params: { filter?: string; hashtag?: string; q?: string; universityId?: string; offset?: number; limit?: number } = {}) => {
+  getPosts: (
+    params: { filter?: string; hashtag?: string; q?: string; universityId?: string; offset?: number; limit?: number } = {},
+    signal?: AbortSignal,
+  ) => {
     const qs = new URLSearchParams();
     if (params.filter) qs.set('filter', params.filter);
     if (params.hashtag) qs.set('hashtag', params.hashtag);
@@ -224,7 +279,14 @@ export const api = {
     if (params.universityId) qs.set('universityId', params.universityId);
     if (params.offset !== undefined) qs.set('offset', String(params.offset));
     if (params.limit !== undefined) qs.set('limit', String(params.limit));
-    return apiRequest<{ posts: PostView[]; total: number; hasMore: boolean }>(`/api/posts?${qs.toString()}`);
+    return apiRequest<{ posts: PostView[]; total: number; hasMore: boolean }>(`/api/posts?${qs.toString()}`, {
+      signal,
+    });
+  },
+
+  getTrendingPost: (universityId?: string) => {
+    const qs = universityId ? `?universityId=${encodeURIComponent(universityId)}` : '';
+    return apiRequest<{ post: PostView | null }>(`/api/posts/trending${qs}`);
   },
 
   getPost: (id: string) => apiRequest<{ post: PostView }>(`/api/posts/${id}`),
@@ -290,7 +352,10 @@ export const api = {
     apiRequest<{ ok: boolean; post?: PostView }>(`/api/posts/${postId}/comments/${commentId}`, { method: 'DELETE' }),
 
   // Connections
-  discoverStudents: (params: { q?: string; universityId?: string; facultyId?: string; departmentId?: string; interest?: string } = {}) => {
+  discoverStudents: (
+    params: { q?: string; universityId?: string; facultyId?: string; departmentId?: string; interest?: string } = {},
+    signal?: AbortSignal,
+  ) => {
     const qs = new URLSearchParams();
     if (params.q) qs.set('q', params.q);
     if (params.universityId) qs.set('universityId', params.universityId);
@@ -300,7 +365,7 @@ export const api = {
     return apiRequest<{
       students: PublicUserProfile[];
       incomingRequests: Array<{ id: string; requester: PublicUserProfile; createdAt: string }>;
-    }>(`/api/students/discover?${qs.toString()}`);
+    }>(`/api/students/discover?${qs.toString()}`, { signal });
   },
 
   toggleFollow: (targetUserId: string) =>
@@ -352,7 +417,10 @@ export const api = {
     }),
 
   // Marketplace
-  getMarketplace: (params: { universityId?: string; categoryId?: string; q?: string; saved?: boolean } = {}) => {
+  getMarketplace: (
+    params: { universityId?: string; categoryId?: string; q?: string; saved?: boolean } = {},
+    signal?: AbortSignal,
+  ) => {
     const qs = new URLSearchParams();
     if (params.universityId) qs.set('universityId', params.universityId);
     if (params.categoryId) qs.set('categoryId', params.categoryId);
@@ -360,6 +428,7 @@ export const api = {
     if (params.saved) qs.set('saved', 'true');
     return apiRequest<{ categories: MarketplaceCategory[]; listings: MarketplaceListingView[] }>(
       `/api/marketplace?${qs.toString()}`,
+      { signal },
     );
   },
   createListing: (body: {

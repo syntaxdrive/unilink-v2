@@ -212,6 +212,36 @@ export function createSocialRouter(store: DatabaseStore, hub: RealtimeHub): Rout
     });
   });
 
+  // Trending spotlight post (highest engagement with gentle recency boost)
+  router.get('/posts/trending', optionalAuth, (req: AuthenticatedRequest, res) => {
+    const viewerId = req.auth?.sub;
+    const viewerUniversityId =
+      req.auth?.universityId ?? (typeof req.query.universityId === 'string' ? req.query.universityId : '');
+
+    const candidates = store.data.posts.filter((p) => !p.deletedAt);
+    if (candidates.length === 0) {
+      res.json({ post: null });
+      return;
+    }
+
+    const scored = candidates
+      .map((post) => {
+        const reactions = store.data.reactions.filter((r) => r.postId === post.id).length;
+        const comments = store.data.comments.filter((c) => c.postId === post.id && !c.deletedAt).length;
+        const reposts = store.data.reposts.filter((r) => r.postId === post.id).length;
+        const shares = post.shareCount ?? 0;
+        const rawEngagement = reactions * 2 + comments * 3 + reposts * 2.5 + shares * 1.5;
+        const ageHours = Math.max(1, (Date.now() - new Date(post.createdAt).getTime()) / 3_600_000);
+        const recencyFactor = 1 / Math.pow(ageHours / 24 + 1, 0.35);
+        const campusLift = viewerUniversityId && post.universityId === viewerUniversityId ? 1.15 : 1;
+        return { post, score: (rawEngagement + 0.5) * recencyFactor * campusLift };
+      })
+      .sort((a, b) => b.score - a.score);
+
+    const top = scored[0] ? projectPost(store, scored[0].post.id, viewerId) : null;
+    res.json({ post: top });
+  });
+
   router.get('/posts/:id', optionalAuth, (req: AuthenticatedRequest, res) => {
     const post = projectPost(store, req.params.id, req.auth?.sub);
     if (!post) {

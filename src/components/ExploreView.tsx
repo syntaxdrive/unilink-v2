@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { BadgeCheck, Check, MessageSquare, Search, UserCheck, UserPlus, X } from 'lucide-react';
+import { Award, BadgeCheck, Check, ExternalLink, MessageSquare, Search, UserCheck, UserPlus, X } from 'lucide-react';
 import type {
   AuthenticatedSessionUser,
   Department,
@@ -8,6 +8,8 @@ import type {
   University,
 } from '../../shared/types.ts';
 import { api } from '../services/api.ts';
+import { useDebouncedValue } from '../hooks/useDebouncedValue.ts';
+import { appStore } from '../store/appStore.ts';
 import { Avatar } from './Avatar.tsx';
 
 interface ExploreViewProps {
@@ -32,33 +34,43 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
     Array<{ id: string; requester: PublicUserProfile; createdAt: string }>
   >([]);
   const [q, setQ] = useState('');
+  const debouncedQ = useDebouncedValue(q, 250);
   const [universityId, setUniversityId] = useState('');
   const [facultyId, setFacultyId] = useState('');
   const [departmentId, setDepartmentId] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
-  const loadStudents = useCallback(async () => {
+  const loadStudents = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     setError('');
     try {
-      const res = await api.discoverStudents({
-        q: q || undefined,
-        universityId: universityId || undefined,
-        facultyId: facultyId || undefined,
-        departmentId: departmentId || undefined,
-      });
+      const hasFilters = Boolean(debouncedQ || universityId || facultyId || departmentId);
+      const res = await api.discoverStudents(
+        {
+          q: debouncedQ || undefined,
+          universityId: universityId || undefined,
+          facultyId: facultyId || undefined,
+          departmentId: departmentId || undefined,
+        },
+        signal,
+      );
+      if (signal?.aborted) return;
       setStudents(res.students);
       setIncomingRequests(res.incomingRequests);
+      appStore.upsertUsers(res.students, !hasFilters);
     } catch (err) {
+      if ((err instanceof DOMException && err.name === 'AbortError') || signal?.aborted) return;
       setError(err instanceof Error ? err.message : 'Unable to discover students.');
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
-  }, [q, universityId, facultyId, departmentId]);
+  }, [debouncedQ, universityId, facultyId, departmentId]);
 
   useEffect(() => {
-    void loadStudents();
+    const controller = new AbortController();
+    void loadStudents(controller.signal);
+    return () => controller.abort();
   }, [loadStudents]);
 
   const handleFollow = async (targetUserId: string) => {
@@ -69,8 +81,11 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
     try {
       const res = await api.toggleFollow(targetUserId);
       setStudents((prev) => prev.map((s) => (s.id === targetUserId ? res.profile : s)));
+      appStore.upsertUsers([res.profile]);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Action failed.');
+      const msg = err instanceof Error ? err.message : 'Action failed.';
+      setError(msg);
+      appStore.toast(msg, 'error');
     }
   };
 
@@ -82,17 +97,24 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
     try {
       const res = await api.requestConnection(targetUserId);
       setStudents((prev) => prev.map((s) => (s.id === targetUserId ? res.profile : s)));
+      appStore.upsertUsers([res.profile]);
+      appStore.toast('Connection request sent.', 'success');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Connection request failed.');
+      const msg = err instanceof Error ? err.message : 'Connection request failed.';
+      setError(msg);
+      appStore.toast(msg, 'error');
     }
   };
 
   const handleRespondRequest = async (connectionId: string, action: 'accept' | 'decline') => {
     try {
       await api.respondConnection(connectionId, action);
+      appStore.toast(action === 'accept' ? 'Connection accepted.' : 'Connection declined.', 'info');
       await loadStudents();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to respond.');
+      const msg = err instanceof Error ? err.message : 'Unable to respond.';
+      setError(msg);
+      appStore.toast(msg, 'error');
     }
   };
 
@@ -260,12 +282,45 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
                   </div>
                 </div>
 
-                <p className="text-xs text-neutral-700 mt-3 line-clamp-2 leading-relaxed">{student.bio}</p>
+                {student.headline && (
+                  <p className="text-xs font-medium text-neutral-900 mt-2.5 line-clamp-1">{student.headline}</p>
+                )}
+
+                <p className="text-xs text-neutral-700 mt-2 line-clamp-2 leading-relaxed">{student.bio}</p>
+
+                {(student.skills?.length ?? 0) > 0 && (
+                  <p className="text-xs text-neutral-600 mt-2 truncate">
+                    <span className="font-medium text-neutral-800">Skills:</span> {student.skills!.join(' · ')}
+                  </p>
+                )}
 
                 {student.interests.length > 0 && (
-                  <p className="text-xs text-neutral-500 mt-2.5 truncate">
+                  <p className="text-xs text-neutral-500 mt-1.5 truncate">
                     {student.interests.join(' · ')}
                   </p>
+                )}
+
+                {((student.socialLinks?.length ?? 0) > 0 || (student.certifications?.length ?? 0) > 0) && (
+                  <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
+                    {student.certifications && student.certifications.length > 0 && (
+                      <span className="inline-flex items-center gap-1 text-neutral-600 font-medium tabular-nums">
+                        <Award className="w-3.5 h-3.5 text-emerald-800" />
+                        {student.certifications.length} cert{student.certifications.length === 1 ? '' : 's'}
+                      </span>
+                    )}
+                    {student.socialLinks?.slice(0, 3).map((link, idx) => (
+                      <a
+                        key={`${link.platform}-${idx}`}
+                        href={link.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-0.5 font-medium text-emerald-800 hover:underline capitalize"
+                      >
+                        <span>{link.label || link.platform}</span>
+                        <ExternalLink className="w-2.5 h-2.5" />
+                      </a>
+                    ))}
+                  </div>
                 )}
               </div>
 
