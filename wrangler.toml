@@ -1,0 +1,54 @@
+name = "unilink-app"
+main = "cloudflare/worker.ts"
+compatibility_date = "2025-02-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Serves the compiled Vite React PWA (./dist) from the exact same origin
+# while routing /api/*, /ws, /uploads/*, and /.well-known/assetlinks.json to the Worker first.
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*", "/ws", "/uploads/*", "/.well-known/*"]
+
+# Swap Express imports to our lightweight Web-standard Router shim when bundling for Workers.
+[alias]
+express = "./cloudflare/expressShim.ts"
+
+# Cloudflare D1 (SQLite) Database
+# Replace database_id with the ID printed by: npx wrangler d1 create unilink-db
+[[d1_databases]]
+binding = "DB"
+database_name = "unilink-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+migrations_dir = "cloudflare/migrations"
+
+# Cloudflare R2 Object Storage (images, videos, voice notes, PDFs)
+# Create with: npx wrangler r2 bucket create unilink-media
+[[r2_buckets]]
+binding = "MEDIA_BUCKET"
+bucket_name = "unilink-media"
+
+# Cloudflare Durable Objects (live WebSockets for chat, presence, and Study Rooms)
+[[durable_objects.bindings]]
+name = "REALTIME_HUB"
+class_name = "RealtimeHubDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RealtimeHubDO"]
+
+[vars]
+NODE_ENV = "production"
+ALLOWED_ORIGIN = "https://unilink.ng"
+APP_URL = "https://unilink.ng"
+EMAIL_FROM = "UniLink <no-reply@unilink.ng>"
+
+# Optional public JSON string for PWABuilder Android TWA (.well-known/assetlinks.json)
+# ASSETLINKS_JSON = '[{"relation":["delegate_permission/common.handle_all_urls"],"target":{...}}]'
+
+# Set private secrets securely (never commit values here):
+#   npx wrangler secret put SESSION_SECRET
+#   npx wrangler secret put ADMIN_PASSCODE
+#   npx wrangler secret put RESEND_API_KEY
+#   npx wrangler secret put GEMINI_API_KEY   # optional

@@ -10,15 +10,19 @@ export interface AuthenticatedRequest extends Request {
 const RATE_BUCKETS = new Map<string, { count: number; resetAt: number }>();
 
 const RATE_PRUNE_INTERVAL_MS = 5 * 60_000;
-const ratePruneTimer = setInterval(() => {
-  const now = Date.now();
+let lastRatePruneAt = 0;
+
+function maybePruneRateBuckets(now: number): void {
+  if (now - lastRatePruneAt < RATE_PRUNE_INTERVAL_MS && RATE_BUCKETS.size < 500) {
+    return;
+  }
+  lastRatePruneAt = now;
   for (const [key, bucket] of RATE_BUCKETS) {
     if (bucket.resetAt <= now) {
       RATE_BUCKETS.delete(key);
     }
   }
-}, RATE_PRUNE_INTERVAL_MS);
-ratePruneTimer.unref?.();
+}
 
 export function securityHeaders(_req: Request, res: Response, next: NextFunction): void {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -29,8 +33,9 @@ export function securityHeaders(_req: Request, res: Response, next: NextFunction
 
 export function rateLimit(maxRequests: number, windowMs: number) {
   return (req: Request, res: Response, next: NextFunction): void => {
-    const key = `${req.ip ?? 'local'}:${req.baseUrl}${req.path}`;
     const now = Date.now();
+    maybePruneRateBuckets(now);
+    const key = `${req.ip ?? 'local'}:${req.baseUrl}${req.path}`;
     const bucket = RATE_BUCKETS.get(key);
     if (!bucket || bucket.resetAt <= now) {
       RATE_BUCKETS.set(key, { count: 1, resetAt: now + windowMs });

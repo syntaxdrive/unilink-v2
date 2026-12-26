@@ -1,8 +1,17 @@
 import crypto from 'node:crypto';
 import type { UserRole } from '../../shared/types.ts';
 
-// Runtime-ephemeral fallback if JWT_SECRET is unset (never stored in client code or .env.example)
-const RUNTIME_SIGNING_KEY = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+// Lazy signing key resolution (avoids global-scope CSPRNG on Cloudflare Workers and picks up runtime env.SESSION_SECRET)
+let ephemeralFallbackKey: string | null = null;
+
+function getSigningKey(): string {
+  const configured = process.env.SESSION_SECRET?.trim();
+  if (configured) return configured;
+  if (!ephemeralFallbackKey) {
+    ephemeralFallbackKey = crypto.randomBytes(32).toString('hex');
+  }
+  return ephemeralFallbackKey;
+}
 
 export const ACCESS_TOKEN_TTL_SECONDS = 15 * 60;
 export const REFRESH_TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60;
@@ -82,7 +91,7 @@ export function signAccessToken(payload: Omit<AccessTokenPayload, 'iat' | 'exp'>
   const header = base64UrlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
   const body = base64UrlEncode(JSON.stringify(fullPayload));
   const signature = crypto
-    .createHmac('sha256', RUNTIME_SIGNING_KEY)
+    .createHmac('sha256', getSigningKey())
     .update(`${header}.${body}`)
     .digest('base64url');
   return `${header}.${body}.${signature}`;
@@ -94,7 +103,7 @@ export function verifyAccessToken(token: string): AccessTokenPayload | null {
     if (parts.length !== 3) return null;
     const [header, body, sig] = parts;
     const expectedSig = crypto
-      .createHmac('sha256', RUNTIME_SIGNING_KEY)
+      .createHmac('sha256', getSigningKey())
       .update(`${header}.${body}`)
       .digest('base64url');
 
